@@ -251,20 +251,27 @@ impl Store {
         replay_claim(&*self.lock()?, operation, claimant)
     }
 
-    pub(crate) fn has_completed_output(&self, operation: &OperationId) -> Result<bool> {
+    pub(crate) fn completed_outcome(
+        &self,
+        operation: &OperationId,
+    ) -> Result<Option<TerminalOutcome>> {
         let c = self.lock()?;
         if exact_claim_state(&c, operation, &operation.request)? != Some(super::ClaimState::Settled)
         {
-            return Ok(false);
+            return Ok(None);
         }
-        Ok(
-            exact_terminal(&c, operation)?.is_some_and(|(_, outcome, _)| {
+        Ok(exact_terminal(&c, operation)?
+            .map(|(_, outcome, _)| outcome)
+            .filter(|outcome| {
                 matches!(
                     outcome,
                     TerminalOutcome::Success | TerminalOutcome::Failure(_)
                 )
-            }),
-        )
+            }))
+    }
+
+    pub(crate) fn has_completed_output(&self, operation: &OperationId) -> Result<bool> {
+        Ok(self.completed_outcome(operation)?.is_some())
     }
 }
 

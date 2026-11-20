@@ -26,6 +26,8 @@ impl AdmissionGuard for Guard {}
 struct Host {
     identity: HostIdentity,
     surface: Arc<ToolSurface>,
+    refused_call: Option<(Arc<Store>, crate::model::CallId)>,
+    acknowledgments: Mutex<Vec<crate::model::OperationId>>,
 }
 #[async_trait]
 impl HostActor for Host {
@@ -36,10 +38,27 @@ impl HostActor for Host {
         &self.identity
     }
     async fn admit(&self) -> Result<Box<dyn AdmissionGuard>, EmbeddedError> {
+        if let Some((store, call)) = &self.refused_call
+            && store
+                .recover_pending()?
+                .iter()
+                .any(|claim| &claim.call_id == call)
+        {
+            return Err(EmbeddedError::AdmissionClosed);
+        }
         Ok(Box::new(Guard))
     }
     async fn tool_surface(&self) -> Result<Arc<ToolSurface>, EmbeddedError> {
         Ok(self.surface.clone())
+    }
+    async fn output_committed(&self, operation: &crate::model::OperationId) -> Result<(), String> {
+        if let Some((_, refused)) = &self.refused_call
+            && &operation.call == refused
+        {
+            return Err("no dispatched native operation".into());
+        }
+        self.acknowledgments.lock().unwrap().push(operation.clone());
+        Ok(())
     }
     async fn wake(&self, _: i64) -> Result<(), String> {
         panic!("no inbox")
@@ -64,11 +83,16 @@ impl Provider for Dispatcher {
         &self,
         name: &str,
         input: ToolInput,
-        _: CallContext,
+        context: CallContext,
     ) -> ProviderCompletion {
         self.entered.send((name.into(), input.clone())).unwrap();
         let result =
             match (name, input) {
+                ("work", ToolInput::Function(args)) if args.get("value") == Some(&json!(-1)) => {
+                    Err(ProviderError::Tool("host request admission closed".into())
+                        .into_tool_failure()
+                        .before_dispatch(context.operation.as_ref()))
+                }
                 ("work", ToolInput::Function(args))
                     if args.get("value").and_then(Value::as_u64).is_some()
                         && args.as_object().unwrap().len() == 1 =>
@@ -138,7 +162,16 @@ fn call(id: &str, name: &str, arguments: Value) -> Item {
     )
 }
 fn host(dispatcher: Arc<Dispatcher>) -> Arc<Host> {
+    host_with_gate(dispatcher, None)
+}
+
+fn host_with_gate(
+    dispatcher: Arc<Dispatcher>,
+    refused_call: Option<(Arc<Store>, crate::model::CallId)>,
+) -> Arc<Host> {
     Arc::new(Host {
+        refused_call,
+        acknowledgments: Mutex::new(vec![]),
         identity: HostIdentity { run: "portable".into(), actor: AgentPath("/root".into()), incarnation: "one".into() },
         surface: Arc::new(ToolSurface::new("portable-v1".into(), vec![json!({"type":"function","name":"work","strict":true,"parameters":{"type":"object","properties":{"value":{"type":"integer"}},"required":["value"],"additionalProperties":false}})], dispatcher).unwrap()),
     })
@@ -240,6 +273,89 @@ async fn streamed_function_results_isolate_refusals_and_wait_for_actual_results(
         .provider()
         .validate_resume(&completed.head_request)
         .unwrap();
+}
+
+#[tokio::test]
+async fn host_refusal_before_dispatch_never_acknowledges_an_unissued_operation() {
+    let path = std::env::temp_dir().join(format!("predispatch-{}.sqlite", uuid::Uuid::new_v4()));
+    let refused = crate::model::CallId("before-dispatch".into());
+    let forwarded = crate::model::CallId("after-dispatch".into());
+    let mut original_head = None;
+    for recover in [false, true] {
+        let store = Arc::new(Store::open(&path).unwrap());
+        let (entered, mut entries) = mpsc::unbounded_channel();
+        let dispatcher = Arc::new(Dispatcher {
+            entered,
+            finish: Semaphore::new(0),
+        });
+        let host = host_with_gate(dispatcher, Some((store.clone(), refused.clone())));
+        let conversation = Conversation::attach(store.clone(), host.clone(), None)
+            .await
+            .unwrap();
+        let script = Arc::new(Script {
+            requests: Arc::new(Mutex::new(vec![])),
+            release_response: Semaphore::new(0),
+            turns: Mutex::new(if recover {
+                VecDeque::new()
+            } else {
+                vec![
+                    ResponsesTurn { response_id:"refused".into(), items:vec![call(&refused.0, "work", json!({"value":1}))], usage:Usage::default() },
+                    ResponsesTurn { response_id:"dispatched".into(), items:vec![call(&forwarded.0, "work", json!({"value":-1}))], usage:Usage::default() },
+                    ResponsesTurn { response_id:"done".into(), items:vec![Item(json!({"type":"message","role":"assistant","phase":"final_answer","content":"done"}))], usage:Usage::default() }
+                ].into()
+            }),
+        });
+        let engine = conversation
+            .engine::<Offline, _>(
+                script,
+                Arc::new(crate::turn::JobScheduler::new(2).unwrap()),
+                config(),
+                NonZeroU64::new(100_000).unwrap(),
+            )
+            .unwrap();
+        let (_cancel, cancel) = watch::channel(false);
+        let (_sender, mail) = mpsc::unbounded_channel();
+        let result = if recover {
+            engine
+                .run_recovering_embedded(None, vec![], cancel, mail)
+                .await
+        } else {
+            engine.run_embedded(None, vec![], cancel, mail).await
+        }
+        .unwrap();
+        if recover {
+            assert_eq!(original_head.as_ref(), Some(&result.head_request));
+        } else {
+            original_head = Some(result.head_request);
+            assert_eq!(
+                entries.try_recv().unwrap().1,
+                ToolInput::Function(json!({"value":-1}))
+            );
+        }
+        assert!(entries.try_recv().is_err());
+        let acknowledgments = host.acknowledgments.lock().unwrap();
+        assert!(acknowledgments.iter().all(|op| op.call == forwarded));
+        assert!(
+            !acknowledgments.is_empty(),
+            "recovery={recover}: the dispatched owner must receive its acknowledgment"
+        );
+        for call in [&refused, &forwarded] {
+            let output = result
+                .transcript
+                .iter()
+                .find(|item| {
+                    item.0["type"] == "function_call_output" && item.0["call_id"] == call.0
+                })
+                .unwrap();
+            assert!(
+                output.0["output"]
+                    .as_str()
+                    .unwrap()
+                    .contains("host request admission closed")
+            );
+        }
+    }
+    std::fs::remove_file(path).unwrap();
 }
 
 #[tokio::test]

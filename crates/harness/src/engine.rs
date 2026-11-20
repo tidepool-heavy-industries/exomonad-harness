@@ -4174,15 +4174,18 @@ impl<A: Auth, P: Provider + 'static, C: ResponsesTransport> Engine<A, P, C> {
         async {
             // A fork replays its ancestor's result; only the issuing conversation
             // can acknowledge the owner's live execution boundary.
-            if operation.origin == self.origin && self.store.has_completed_output(operation)? {
+            if operation.origin == self.origin {
+                let Some(outcome) = self.store.completed_outcome(operation)? else {
+                    return Ok(());
+                };
                 let invocation = self
                     .store
                     .invocation_item(&operation.request, &operation.call)?
                     .ok_or_else(|| EngineError::MissingOperationInvocation(operation.clone()))?;
                 // The reserved Engine wait has no provider-issued operation. Read
                 // its original invocation so recovery uses the same settlement owner.
-                if ToolSettlementOwner::for_invocation(&invocation)
-                    == ToolSettlementOwner::EngineYield
+                if ToolSettlementOwner::for_invocation(&invocation) == ToolSettlementOwner::EngineYield
+                    || matches!(outcome, crate::store::TerminalOutcome::Failure(ref error) if error.dispatch_was_refused(operation))
                 {
                     return Ok(());
                 }

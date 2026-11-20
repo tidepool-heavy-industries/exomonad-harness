@@ -15,6 +15,7 @@ pub enum MetadataOmission {
 /// Metadata is descriptive: scheduling and cancellation never parse it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ToolFailure {
+    undispatched_operation: Option<Box<crate::model::OperationId>>,
     message: String,
     provider_context: bool,
     metadata: Option<Value>,
@@ -24,6 +25,20 @@ pub struct ToolFailure {
 }
 
 impl ToolFailure {
+    /// Only the gate that owns admission can certify that dispatch never occurred.
+    pub(crate) fn before_dispatch(mut self, operation: Option<&crate::model::OperationId>) -> Self {
+        self.undispatched_operation = operation.cloned().map(Box::new);
+        self
+    }
+
+    pub(crate) fn confirm_dispatch(&mut self) {
+        self.undispatched_operation = None;
+    }
+
+    pub(crate) fn dispatch_was_refused(&self, operation: &crate::model::OperationId) -> bool {
+        self.undispatched_operation.as_deref() == Some(operation)
+    }
+
     pub(super) fn with_tool_prefix(mut self) -> Self {
         if !self.provider_context {
             self.message = format!("tool failed: {}", self.message);
@@ -96,6 +111,7 @@ impl From<String> for ToolFailure {
     fn from(message: String) -> Self {
         Self {
             message,
+            undispatched_operation: None,
             provider_context: false,
             metadata: None,
             metadata_omitted: None,
@@ -123,6 +139,8 @@ impl std::fmt::Display for ToolFailure {
 enum FailureWire {
     Text(String),
     Structured {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        undispatched_operation: Option<Box<crate::model::OperationId>>,
         message: String,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         provider_context: bool,
@@ -137,7 +155,8 @@ enum FailureWire {
 
 impl Serialize for ToolFailure {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        if !self.provider_context
+        if self.undispatched_operation.is_none()
+            && !self.provider_context
             && self.metadata.is_none()
             && self.metadata_omitted.is_none()
             && self.result_receipt.is_none()
@@ -145,6 +164,7 @@ impl Serialize for ToolFailure {
             self.message.serialize(serializer)
         } else {
             FailureWire::Structured {
+                undispatched_operation: self.undispatched_operation.clone(),
                 message: self.message.clone(),
                 provider_context: self.provider_context,
                 metadata: self.metadata.clone(),
@@ -161,6 +181,7 @@ impl<'de> Deserialize<'de> for ToolFailure {
         Ok(match FailureWire::deserialize(deserializer)? {
             FailureWire::Text(message) => message.into(),
             FailureWire::Structured {
+                undispatched_operation,
                 message,
                 provider_context,
                 metadata: Some(metadata),
@@ -168,17 +189,20 @@ impl<'de> Deserialize<'de> for ToolFailure {
                 ..
             } => {
                 let mut failure = Self::with_metadata(message, metadata);
+                failure.undispatched_operation = undispatched_operation;
                 failure.provider_context = provider_context;
                 failure.result_receipt = result_receipt;
                 failure
             }
             FailureWire::Structured {
+                undispatched_operation,
                 message,
                 provider_context,
                 metadata: None,
                 metadata_omitted,
                 result_receipt,
             } => Self {
+                undispatched_operation,
                 message,
                 provider_context,
                 metadata: None,

@@ -1136,23 +1136,32 @@ impl Provider for PinnedProvider {
         context: CallContext,
     ) -> crate::provider::ProviderCompletion {
         if let Err(error) = self.validate(name, &input, &context).await {
-            return crate::provider::ProviderCompletion::unedited(Err(error.into_tool_failure()));
+            return crate::provider::ProviderCompletion::unedited(Err(error
+                .into_tool_failure()
+                .before_dispatch(context.operation.as_ref())));
         }
         let input = match &self.surface.encoding {
             Some(encoding) => match encoding.decode(name, input) {
                 Ok((input, _)) => input,
                 Err(error) => {
-                    return crate::provider::ProviderCompletion::unedited(Err(
-                        error.into_tool_failure()
-                    ));
+                    return crate::provider::ProviderCompletion::unedited(Err(error
+                        .into_tool_failure()
+                        .before_dispatch(context.operation.as_ref())));
                 }
             },
             None => input,
         };
-        self.surface
+        let mut completion = self
+            .surface
             .dispatcher
             .complete_call(name, input, context)
-            .await
+            .await;
+        if let crate::turn::JobOutput::Completed(Err(failure)) = &mut completion.output {
+            // The selected dispatcher may forward a failure from another operation.
+            // This invocation crossed its own dispatch boundary.
+            failure.confirm_dispatch();
+        }
+        completion
     }
     async fn call_with_context(
         &self,
