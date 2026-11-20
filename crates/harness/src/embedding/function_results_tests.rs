@@ -325,6 +325,44 @@ async fn host_refusal_before_dispatch_never_acknowledges_an_unissued_operation()
         .unwrap();
         if recover {
             assert_eq!(original_head.as_ref(), Some(&result.head_request));
+            let claims = store
+                .claims_on_branch_lineage(&result.head_request, "/root")
+                .unwrap();
+            let operation = |call: &CallId| {
+                claims
+                    .iter()
+                    .find(|claim| &claim.operation.call == call)
+                    .unwrap()
+                    .operation
+                    .clone()
+            };
+            let denied = operation(&refused);
+            let other = operation(&forwarded);
+            let Some(crate::store::TerminalOutcome::Failure(failure)) =
+                store.completed_outcome(&denied).unwrap()
+            else {
+                panic!("the stored denied claim must contain its terminal failure")
+            };
+            assert!(failure.dispatch_was_refused(&denied));
+            assert!(!failure.dispatch_was_refused(&OperationId {
+                request: other.request,
+                ..denied.clone()
+            }));
+            let mut different_origin = denied.clone();
+            let crate::model::ConversationIdentity::Embedded { incarnation, .. } =
+                &mut different_origin.origin
+            else {
+                panic!("expected embedded origin")
+            };
+            incarnation.push_str("-next");
+            assert!(!failure.dispatch_was_refused(&different_origin));
+            for old in [
+                json!("host request admission closed"),
+                json!({"message":"host request admission closed","provider_context":true}),
+            ] {
+                let legacy: ToolFailure = serde_json::from_value(old).unwrap();
+                assert!(!legacy.dispatch_was_refused(&denied));
+            }
         } else {
             original_head = Some(result.head_request);
             assert_eq!(
