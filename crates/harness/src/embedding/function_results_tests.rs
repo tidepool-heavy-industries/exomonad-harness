@@ -1,8 +1,8 @@
 use super::*;
 use crate::engine::{EngineConfig, ResponsesTransport};
 use crate::item::FunctionArgumentError;
-use crate::model::Effort;
-use crate::provider::ProviderCompletion;
+use crate::model::{CallId, Effort, OperationId};
+use crate::provider::{ProviderCompletion, ToolFailure};
 use crate::transport::sse::StreamEvent;
 use crate::transport::{
     Auth, PreparedProviderRequest, ResponsesProtocol, ResponsesRequest, ResponsesRoute,
