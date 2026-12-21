@@ -20,7 +20,7 @@ pub mod history;
 pub mod media;
 mod model_tool_note;
 mod output_publication;
-pub(crate) use output_publication::{RecoveryItem, RecoveryItemKind};
+pub(crate) use output_publication::{RecoveryItem, RecoveryItemKind, is_tool_output};
 mod prepared_request;
 pub mod presentation;
 pub(crate) use prepared_request::PrepareProviderError;

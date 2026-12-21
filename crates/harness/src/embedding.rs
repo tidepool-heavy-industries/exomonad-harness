@@ -1041,6 +1041,10 @@ impl Provider for PinnedProvider {
         self.surface.encoding.as_ref().map(|map| map.profile())
     }
 
+    fn retained_model_outputs(&self) -> Option<crate::provider::RetainedModelOutputs<'_>> {
+        self.surface.dispatcher.retained_model_outputs()
+    }
+
     fn model_visible_item(
         &self,
         request: &crate::model::RequestId,

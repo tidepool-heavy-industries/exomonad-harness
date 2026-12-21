@@ -42,6 +42,7 @@ struct Host {
     store: Arc<Store>,
     mode: Mode,
     native: bool,
+    retained_projection: bool,
     retained: AtomicUsize,
     last_operation: Mutex<Option<OperationId>>,
     handle: Mutex<Option<(OperationId, ContextTransaction)>>,
@@ -166,11 +167,19 @@ impl Provider for Host {
             activation_terminal: None,
         }
     }
+    fn retained_model_outputs(&self) -> Option<crate::provider::RetainedModelOutputs<'_>> {
+        self.retained_projection
+            .then(|| self.store.retained_model_outputs())
+    }
     fn model_visible_item(
         &self,
         request: &RequestId,
         item: &Item,
     ) -> Result<Option<crate::provider::ModelVisibleItemCandidate>, ProviderError> {
+        assert!(
+            !self.retained_projection,
+            "retained projection must use the batch"
+        );
         if self.native {
             let Some(call) = item.0["call_id"].as_str() else {
                 return Ok(None);
@@ -292,6 +301,7 @@ async fn exercise_formatted_with_profile(mode: Mode, native: bool, bounded: bool
         store: store.clone(),
         mode,
         native,
+        retained_projection: false,
         retained: AtomicUsize::new(0),
         last_operation: Mutex::new(None),
         handle: Mutex::new(None),
@@ -737,20 +747,26 @@ impl ResponsesTransport for EmbeddedScript {
 
 #[tokio::test]
 async fn embedded_round_projects_native_receipt_in_prepared_input_and_wire_body() {
-    exercise_embedded_projection(Mode::Committed).await;
+    exercise_embedded_projection(Mode::Committed, false).await;
 }
 
 #[tokio::test]
 async fn embedded_round_refuses_unissued_projection_before_next_provider_request() {
-    exercise_embedded_projection(Mode::ForgedProjection).await;
+    exercise_embedded_projection(Mode::ForgedProjection, false).await;
 }
 
-async fn exercise_embedded_projection(mode: Mode) {
+#[tokio::test]
+async fn embedded_round_batches_retained_outputs_before_wire_submission() {
+    exercise_embedded_projection(Mode::Committed, true).await;
+}
+
+async fn exercise_embedded_projection(mode: Mode, retained_projection: bool) {
     let store = Arc::new(Store::memory().unwrap());
     let dispatcher = Arc::new(Host {
         store: store.clone(),
         mode,
         native: true,
+        retained_projection,
         retained: AtomicUsize::new(0),
         last_operation: Mutex::new(None),
         handle: Mutex::new(None),

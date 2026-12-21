@@ -1771,33 +1771,23 @@ impl<A: Auth, P: Provider + 'static, C: ResponsesTransport> Engine<A, P, C> {
                 .model
                 .clone()
                 .unwrap_or_else(|| self.config.model.clone());
-            let mut input_hashes = Vec::with_capacity(history.items.len());
             let mut input_occurrences = history.occurrences;
-            let mut model_input = Vec::with_capacity(history.items.len());
-            for (index, (item, (request, hash))) in history
-                .items
+            let mut model_input = history.items;
+            let projected = self
+                .project_model_history(
+                    request_provider.as_ref(),
+                    &mut model_input,
+                    &mut input_occurrences,
+                    Some(&history.provenance),
+                    &parent,
+                )
+                .await?;
+            let mut input_hashes = history
+                .provenance
                 .into_iter()
-                .zip(history.provenance)
-                .enumerate()
-            {
-                if let Some(projected) = self
-                    .qualified_model_visible_projection(
-                        request_provider.as_ref(),
-                        &request,
-                        &item,
-                        input_occurrences.get(index).and_then(Option::as_ref),
-                    )
-                    .await?
-                {
-                    let (item, occurrence) = projected.into_parts();
-                    input_occurrences[index] = Some(occurrence);
-                    input_hashes.push(None);
-                    model_input.push(item);
-                    continue;
-                }
-                input_hashes.push(Some(hash));
-                model_input.push(item);
-            }
+                .zip(projected)
+                .map(|((_, hash), changed)| (!changed).then_some(hash))
+                .collect::<Vec<_>>();
             let mut req = ResponsesRequest {
                 input: model_input,
                 instructions: self
@@ -4625,28 +4615,95 @@ impl<A: Auth, P: Provider + 'static, C: ResponsesTransport> Engine<A, P, C> {
         }
     }
 
-    async fn qualified_model_visible_projection(
+    async fn project_model_history(
         &self,
         provider: &dyn Provider,
-        request: &RequestId,
-        item: &Item,
-        occurrence: Option<&crate::context::Occurrence>,
-    ) -> Result<Option<crate::store::context::CheckedModelItemProjection>, EngineError> {
-        let issuing_request = occurrence
-            .and_then(|occurrence| occurrence.output_operation.as_ref())
-            .map_or(request, |operation| &operation.request);
-        let Some(candidate) = provider.model_visible_item(issuing_request, item)? else {
-            return Ok(None);
-        };
-        let occurrence = occurrence.cloned().ok_or_else(|| {
-            StoreError::Context(crate::context::ContextError::Replay(
-                crate::context::ContextReplayRejection::InvalidMembership,
-            ))
-        })?;
-        let store = self.store.clone();
-        blocking(move || store.qualify_model_visible_item(&occurrence, &candidate))
-            .await
-            .map(Some)
+        items: &mut [Item],
+        occurrences: &mut [Option<crate::context::Occurrence>],
+        provenance: Option<&[(RequestId, ItemHash)]>,
+        source: &RequestId,
+    ) -> Result<Vec<bool>, EngineError> {
+        let mut changed = vec![false; items.len()];
+        let mut selected = Vec::new();
+        if provider
+            .retained_model_outputs()
+            .is_some_and(|policy| std::ptr::eq(policy.0, self.store.as_ref()))
+            && items.iter().enumerate().all(|(index, item)| {
+                if !crate::store::is_tool_output(item) {
+                    return true;
+                }
+                let Some(operation) = occurrences
+                    .get(index)
+                    .and_then(Option::as_ref)
+                    .and_then(|occurrence| occurrence.output_operation.as_ref())
+                else {
+                    return false;
+                };
+                selected.push(index);
+                item.0["call_id"] == operation.call.0
+            })
+        {
+            if !selected.is_empty() {
+                let batch = selected
+                    .iter()
+                    .map(|&index| occurrences[index].take().unwrap())
+                    .collect::<Vec<_>>();
+                let store = self.store.clone();
+                let (batch, projections) = blocking(move || {
+                    let projections = store.project_retained_outputs(&batch)?;
+                    Ok((batch, projections))
+                })
+                .await
+                .map_err(|error| match error {
+                    EngineError::Store(error) => EngineError::from(
+                        crate::provider::ProviderError::Tool(error.to_string().into()),
+                    ),
+                    error => error,
+                })?;
+                for ((index, original), projection) in
+                    selected.into_iter().zip(batch).zip(projections)
+                {
+                    occurrences[index] = Some(if let Some(projection) = projection {
+                        let (item, occurrence) = projection.into_parts();
+                        items[index] = item;
+                        changed[index] = true;
+                        occurrence
+                    } else {
+                        original
+                    });
+                }
+            }
+            return Ok(changed);
+        }
+
+        // A custom provider may select any item and name a specific annotation.
+        // Preserve callback order, including refusal before the next callback.
+        for (index, (item, occurrence)) in items.iter_mut().zip(occurrences).enumerate() {
+            let request = provenance
+                .map(|rows| &rows[index].0)
+                .or_else(|| occurrence.as_ref().map(|row| &row.request))
+                .unwrap_or(source);
+            let issuing_request = occurrence
+                .as_ref()
+                .and_then(|occurrence| occurrence.output_operation.as_ref())
+                .map_or(request, |operation| &operation.request);
+            let Some(candidate) = provider.model_visible_item(issuing_request, item)? else {
+                continue;
+            };
+            let original = occurrence.take().ok_or_else(|| {
+                StoreError::Context(crate::context::ContextError::Replay(
+                    crate::context::ContextReplayRejection::InvalidMembership,
+                ))
+            })?;
+            let store = self.store.clone();
+            let projected =
+                blocking(move || store.qualify_model_visible_item(&original, &candidate)).await?;
+            let (projected_item, projected_occurrence) = projected.into_parts();
+            *item = projected_item;
+            *occurrence = Some(projected_occurrence);
+            changed[index] = true;
+        }
+        Ok(changed)
     }
 
     async fn compact_window(
@@ -4742,25 +4799,15 @@ impl<A: Auth, P: Provider + 'static, C: ResponsesTransport> Engine<A, P, C> {
                     .snapshot_provider()
                     .await
                     .map_err(|error| CompactError::Failed(error.to_string()))?;
-                for (item, occurrence) in input.items.iter_mut().zip(&mut input.occurrences) {
-                    let request = occurrence
-                        .as_ref()
-                        .map_or(source, |occurrence| &occurrence.request);
-                    if let Some(projected) = self
-                        .qualified_model_visible_projection(
-                            request_provider.as_ref(),
-                            request,
-                            item,
-                            occurrence.as_ref(),
-                        )
-                        .await
-                        .map_err(|error| CompactError::Failed(error.to_string()))?
-                    {
-                        let (projected_item, projected_occurrence) = projected.into_parts();
-                        *item = projected_item;
-                        *occurrence = Some(projected_occurrence);
-                    }
-                }
+                self.project_model_history(
+                    request_provider.as_ref(),
+                    &mut input.items,
+                    &mut input.occurrences,
+                    None,
+                    source,
+                )
+                .await
+                .map_err(|error| CompactError::Failed(error.to_string()))?;
                 let prepared = self
                     .prepare_compaction_submission(
                         source,

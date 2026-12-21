@@ -28,6 +28,16 @@ pub struct ModelVisibleItemCandidate {
     pub(crate) annotation_event: i64,
 }
 
+/// An explicit choice of the Store's retained projection policy. The identity
+/// check keeps one provider's output history from selecting another Store's rows.
+pub struct RetainedModelOutputs<'a>(pub(crate) &'a crate::store::Store);
+
+impl crate::store::Store {
+    pub fn retained_model_outputs(&self) -> RetainedModelOutputs<'_> {
+        RetainedModelOutputs(self)
+    }
+}
+
 /// Maximum number of progress events retained while a provider call runs.
 /// When full, the scheduler drops the newest event rather than blocking work.
 pub const JOB_PROGRESS_CAPACITY: usize = 64;
@@ -468,16 +478,28 @@ pub trait Provider: Send + Sync {
         Ok(None)
     }
 
+    /// Select this provider's own retained Store for a whole history cut.
+    /// Custom selection uses the item callback instead.
+    fn retained_model_outputs(&self) -> Option<RetainedModelOutputs<'_>> {
+        None
+    }
+
     /// Optional projection of one durable item for model input. The durable
     /// request is the original issuing request for an authenticated operation
     /// output, even when its occurrence belongs to a successor request. Store
     /// validates any candidate against that exact output occurrence.
     fn model_visible_item(
         &self,
-        _request: &crate::model::RequestId,
-        _item: &crate::item::Item,
+        request: &crate::model::RequestId,
+        item: &crate::item::Item,
     ) -> Result<Option<ModelVisibleItemCandidate>, ProviderError> {
-        Ok(None)
+        let Some(source) = self.retained_model_outputs() else {
+            return Ok(None);
+        };
+        source
+            .0
+            .model_output_for_item(request, item)
+            .map_err(|error| ProviderError::Tool(error.to_string().into()))
     }
 
     /// The canonical result is durable, before ordinary history publication.

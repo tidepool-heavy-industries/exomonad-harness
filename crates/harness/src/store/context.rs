@@ -488,77 +488,97 @@ impl Store {
         let connection = self.lock()?;
         qualify_model_visible_item(&connection, occurrence, candidate)
     }
+
+    /// Only the Store policy can resolve the selected outputs as one cut. An
+    /// operation-only lookup has no occurrence and must find a publication;
+    /// here the ledger authenticates each supplied origin, including copies.
+    pub(crate) fn project_retained_outputs(
+        &self,
+        occurrences: &[Occurrence],
+    ) -> Result<Vec<Option<CheckedModelItemProjection>>> {
+        if occurrences.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.lock()?.read_transaction(|tx| {
+            let ledger = super::output_publication::RecoveryLedger::read(tx, occurrences)?;
+            let events = super::result_inspection::RetainedEvents::read(
+                tx,
+                occurrences
+                    .iter()
+                    .filter_map(|row| row.output_operation.as_ref()),
+            )?;
+            occurrences
+                .iter()
+                .map(|occurrence| {
+                    let (operation, canonical) =
+                        super::output_publication::validated_output(occurrence, &ledger)?
+                            .ok_or(StoreError::OperationOriginMismatch)?;
+                    if canonical != &occurrence.item || occurrence.hash != occurrence.origin.hash {
+                        return Err(StoreError::OperationOriginMismatch);
+                    }
+                    // A claimant-local interruption can be published while the
+                    // issuer is still running. It grants no retained presentation.
+                    let Some(hash) = ledger.recorded_settlement(operation)? else {
+                        return Ok(None);
+                    };
+                    if hash != &occurrence.hash {
+                        if terminal::matches_interrupted_claim(tx, operation, canonical)? {
+                            return Ok(None);
+                        }
+                        return Err(StoreError::OperationOriginMismatch);
+                    }
+                    for candidate in events.candidates(operation, canonical)? {
+                        match apply_model_candidate(occurrence, &candidate) {
+                            Ok(checked) => return Ok(Some(checked)),
+                            Err(StoreError::Context(ContextError::Replay(
+                                ContextReplayRejection::InvalidMembership,
+                            ))) => continue,
+                            Err(error) => return Err(error),
+                        }
+                    }
+                    super::result_inspection::unprojected(operation, canonical)
+                })
+                .collect()
+        })
+    }
 }
 
-pub(super) fn qualify_model_visible_item(
+fn qualify_model_visible_item(
     connection: &Connection,
     occurrence: &Occurrence,
     candidate: &crate::provider::ModelVisibleItemCandidate,
 ) -> Result<CheckedModelItemProjection> {
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct ToolResult {
-        operation: OperationId,
-        output: Item,
-    }
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct ToolAnnotation {
-        ordinal: i64,
-        annotation: crate::invocation::HookAnnotation,
-    }
     let refused = || ContextError::Replay(ContextReplayRejection::InvalidMembership);
     let operation = occurrence.output_operation.as_ref().ok_or_else(refused)?;
-    let kind = super::result_inspection::output_kind(&occurrence.item).map_err(|_| refused())?;
+    super::result_inspection::output_kind(&occurrence.item).map_err(|_| refused())?;
     validate_canonical_history(connection, std::slice::from_ref(occurrence))?;
-    let mut query = connection.prepare(
-        "SELECT r.id,r.payload,a.payload FROM events a JOIN events r \
-             ON r.id=json_extract(a.payload,'$.ordinal') \
-             WHERE a.kind='model_tool_annotation' AND r.kind='model_tool_result' \
-             AND a.request_id=r.request_id AND r.request_id=?1 \
-             AND json_extract(r.payload,'$.operation.call')=?2 \
-             AND r.id=?3 AND a.id=?4",
+    let authorized = super::result_inspection::selected_candidate(
+        connection,
+        operation,
+        &occurrence.item,
+        candidate,
+    )?
+    .ok_or_else(refused)?;
+    apply_model_candidate(occurrence, &authorized)
+}
+
+pub(super) fn apply_model_candidate(
+    occurrence: &Occurrence,
+    candidate: &super::result_inspection::RetainedCandidate,
+) -> Result<CheckedModelItemProjection> {
+    let refused = || ContextError::Replay(ContextReplayRejection::InvalidMembership);
+    let candidate = candidate.checked_item()?;
+    let mut occurrence = occurrence.clone();
+    set_overlay(
+        &mut occurrence,
+        &ContextTextSelector::ToolResultText,
+        candidate.0["output"].as_str().ok_or_else(refused)?,
     )?;
-    let mut rows = query.query(params![
-        operation.request.0,
-        operation.call.0,
-        candidate.result_event,
-        candidate.annotation_event
-    ])?;
-    while let Some(row) = rows.next()? {
-        let result: ToolResult = serde_json::from_str(&row.get::<_, String>(1)?)?;
-        let annotation: ToolAnnotation = serde_json::from_str(&row.get::<_, String>(2)?)?;
-        if annotation.ordinal != row.get::<_, i64>(0)?
-            || result.operation != *operation
-            || result.output != occurrence.item
-        {
-            continue;
-        }
-        let crate::invocation::HookAnnotation::Pruned { replacement, .. } = annotation.annotation
-        else {
-            continue;
-        };
-        let authorized = Item::tool_output(
-            &operation.call,
-            kind,
-            &JobOutput::Completed(Ok(replacement)),
-        );
-        if authorized != candidate.item {
-            continue;
-        }
-        let mut occurrence = occurrence.clone();
-        set_overlay(
-            &mut occurrence,
-            &ContextTextSelector::ToolResultText,
-            candidate.item.0["output"].as_str().ok_or_else(refused)?,
-        )?;
-        let item = project_bodies(&occurrence)?;
-        if item != candidate.item {
-            return Err(refused().into());
-        }
-        return Ok(CheckedModelItemProjection { item, occurrence });
+    let item = project_bodies(&occurrence)?;
+    if &item != candidate {
+        return Err(refused().into());
     }
-    Err(refused().into())
+    Ok(CheckedModelItemProjection { item, occurrence })
 }
 
 fn edited_native(stored: &StoredBlock, candidate: &ContextBlock) -> Result<Vec<Occurrence>> {
@@ -1274,14 +1294,35 @@ pub(super) fn checked_projection(
     }
     let ordered = ordered_occurrences(c, all)?;
     let all = ordered.as_slice();
-    validate_canonical_history(c, all)?;
+    let ledger = super::output_publication::validate_history(c, all)?;
+    let mut outputs = HashMap::<&Origin, (&OperationId, Vec<usize>)>::new();
+    for (index, occurrence) in all.iter().enumerate() {
+        if let Some(operation) = &occurrence.output_operation {
+            let origin = ledger
+                .issuing_call(operation)
+                .ok_or(ContextError::OpaqueModel)?;
+            outputs
+                .entry(origin)
+                .or_insert_with(|| (operation, Vec::new()))
+                .1
+                .push(index);
+        }
+    }
     for occurrence in all {
-        if occurrence
+        let Some(call) = occurrence
             .item
             .tool_call()
             .map_err(|_| ContextError::UnsupportedState)?
-            .is_some()
-            && super::validation::operation_for_occurrence(c, occurrence)?.is_none()
+        else {
+            continue;
+        };
+        if let Some((operation, _)) = outputs.get(&occurrence.origin)
+            && operation.call == call.call_id
+        {
+            // The ledger already proved the unique call at this exact position.
+            // An additional original claimant must still refuse replay.
+            ledger.recorded_settlement(operation)?;
+        } else if super::validation::operation_for_occurrence(c, occurrence)?.is_none()
             && !super::replay::is_validated_completion(c, &occurrence.origin)?
         {
             return Err(
@@ -1313,36 +1354,6 @@ pub(super) fn checked_projection(
         return Err(ContextError::NativeEdit.into());
     }
     let positions = occurrence_positions(all);
-    let operations = all
-        .iter()
-        .filter_map(|occurrence| occurrence.output_operation.clone())
-        .collect::<HashSet<_>>();
-    let invocations = super::validation::invocations_for_operations(c, &operations)?;
-    let mut outputs = HashMap::<Origin, Vec<usize>>::new();
-    for (index, occurrence) in all
-        .iter()
-        .enumerate()
-        .filter(|(_, occurrence)| super::output_publication::is_tool_output(&occurrence.item))
-    {
-        let operation = occurrence.output_operation.as_ref().ok_or_else(|| {
-            StoreError::UnboundOutputPublication {
-                request: occurrence.request.clone(),
-                position: occurrence.position,
-            }
-        })?;
-        let invocation = invocations
-            .get(operation)
-            .ok_or(ContextError::OpaqueModel)?;
-        super::validate_replay_output(
-            &operation.call,
-            invocation.call.input.kind(),
-            &occurrence.item,
-        )?;
-        outputs
-            .entry(invocation.occurrence.clone())
-            .or_default()
-            .push(index);
-    }
     let mut seen = HashSet::new();
     let mut removed = HashSet::new();
     let mut notes = HashMap::new();
@@ -1439,7 +1450,7 @@ pub(super) fn checked_projection(
                 crate::item::ToolKind::Function => "function_call_output",
                 crate::item::ToolKind::Custom => "custom_tool_call_output",
             };
-            let results = outputs
+            let (_, results) = outputs
                 .get(&occurrence.origin)
                 .ok_or(ContextError::OpaqueModel)?;
             let first = results.partition_point(|position| *position <= index);
@@ -1607,9 +1618,9 @@ fn context_request_state_tx(
         let _read =
             tracing::debug_span!(target: "harness::runtime_cost", "lineage_query_and_decode")
                 .entered();
-        history(tx, head, true)?
+        retained_history(tx, head, true)?
     };
-    validate_canonical_history(tx, &canonical)?;
+    // checked_projection owns provider ordering and validates this whole cut.
     let projected = {
         let _projection = tracing::debug_span!(target: "harness::runtime_cost", "portable_history_projection", input_items = canonical.len()).entered();
         checked_projection(

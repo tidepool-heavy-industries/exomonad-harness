@@ -275,6 +275,25 @@ impl Store {
     }
 }
 
+/// An output publication retains the operation, but not the claimant that
+/// issued it. All interrupted claimants of that operation have the same
+/// canonical output, even if a different claimant has since settled.
+pub(super) fn matches_interrupted_claim(
+    c: &Connection,
+    operation: &OperationId,
+    canonical: &Item,
+) -> Result<bool> {
+    let claimant = c.query_row(
+        "SELECT request_id FROM claims WHERE origin=?1 AND origin_request_id=?2 AND call_id=?3 AND state='interrupted' LIMIT 1",
+        params![serde_json::to_string(&operation.origin)?, operation.request.0, operation.call.0],
+        |row| row.get(0).map(RequestId),
+    ).optional()?;
+    let Some(claimant) = claimant else {
+        return Ok(false);
+    };
+    Ok(replay_claim(c, operation, &claimant)?.is_some_and(|output| output.item == *canonical))
+}
+
 pub(super) fn replay_claim(
     c: &Connection,
     operation: &OperationId,

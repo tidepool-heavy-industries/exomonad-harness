@@ -825,6 +825,14 @@ fn here_copy_carries_nearest_exact_terminal_claim_without_reviving_it() {
         store
             .append_operation_output(&operation, &grandchild_head, &grandchild_head)
             .unwrap();
+        let outputs =
+            super::super::context::request_occurrences(&store.lock().unwrap(), &grandchild_head)
+                .unwrap()
+                .into_iter()
+                .filter(|row| row.output_operation.as_ref() == Some(&operation))
+                .collect::<Vec<_>>();
+        assert_eq!(outputs.len(), 1);
+        assert!(store.project_retained_outputs(&outputs).unwrap()[0].is_none());
         let publications = store
             .recovery_history(&grandchild_head)
             .unwrap()
@@ -839,6 +847,24 @@ fn here_copy_carries_nearest_exact_terminal_claim_without_reviving_it() {
                 store.claims_on(&operation.request).unwrap()[0].state,
                 super::super::ClaimState::Pending
             );
+            retain(&store, &operation, "later root success");
+            assert!(store.project_retained_outputs(&outputs).unwrap()[0].is_none());
+            store
+                .append_operation_output(&operation, &operation.request, &operation.request)
+                .unwrap();
+            let root = store
+                .publish_model_output_projection(&operation, json!("root presentation"))
+                .unwrap();
+            assert!(grandchild_head.0 < operation.request.0);
+            assert_eq!(
+                store
+                    .model_output_projection(&operation)
+                    .unwrap()
+                    .unwrap()
+                    .item,
+                root.item
+            );
+            assert!(store.project_retained_outputs(&outputs).unwrap()[0].is_none());
         }
     }
 }

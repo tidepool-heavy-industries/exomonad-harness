@@ -52,7 +52,7 @@ fn inconsistent(request: &RequestId, position: i64) -> StoreError {
     }
 }
 
-pub(super) fn is_tool_output(item: &Item) -> bool {
+pub(crate) fn is_tool_output(item: &Item) -> bool {
     matches!(
         item.0["type"].as_str(),
         Some("function_call_output" | "custom_tool_call_output")
@@ -96,13 +96,20 @@ pub(super) fn validate_occurrence(occurrence: &Occurrence) -> Result<()> {
     .map(drop)
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static LEDGER_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(super) struct RecoveryLedger {
     invocations: HashMap<OperationId, super::validation::IssuedInvocation>,
     sources: HashMap<(RequestId, i64), Occurrence>,
 }
 
 impl RecoveryLedger {
-    fn read(c: &Connection, history: &[Occurrence]) -> Result<Self> {
+    pub(super) fn read(c: &Connection, history: &[Occurrence]) -> Result<Self> {
+        #[cfg(test)]
+        LEDGER_READS.with(|reads| reads.set(reads.get() + 1));
         let _ledger = tracing::debug_span!(target: "harness::runtime_cost", "recovery_ledger", input_items = history.len()).entered();
         let operations = history
             .iter()
@@ -137,7 +144,7 @@ impl RecoveryLedger {
     }
 }
 
-fn validated_output<'a>(
+pub(super) fn validated_output<'a>(
     occurrence: &'a Occurrence,
     ledger: &'a RecoveryLedger,
 ) -> Result<Option<(&'a OperationId, &'a Item)>> {
@@ -207,6 +214,13 @@ fn decode(c: &Connection, occurrence: Occurrence, ledger: &RecoveryLedger) -> Re
 }
 
 impl RecoveryLedger {
+    pub(super) fn recorded_settlement(&self, operation: &OperationId) -> Result<Option<&ItemHash>> {
+        self.invocations
+            .get(operation)
+            .ok_or(StoreError::OperationOriginMismatch)?
+            .recorded_settlement()
+    }
+
     pub(super) fn issuing_call(&self, operation: &OperationId) -> Option<&crate::context::Origin> {
         self.invocations
             .get(operation)

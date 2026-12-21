@@ -55,6 +55,21 @@ pub(super) fn invocation_item(
 pub(crate) struct IssuedInvocation {
     pub call: ToolCall,
     pub occurrence: Origin,
+    competing_claim: bool,
+    settled: Option<ItemHash>,
+}
+
+impl IssuedInvocation {
+    /// A matching exact operation does not exclude a second original claim
+    /// for the same issuing call. Only direct model lookup needs uniqueness.
+    pub(super) fn recorded_settlement(&self) -> Result<Option<&ItemHash>> {
+        if self.competing_claim {
+            return Err(StoreError::AmbiguousReplayCall {
+                call_id: self.call.call_id.0.clone(),
+            });
+        }
+        Ok(self.settled.as_ref())
+    }
 }
 
 /// Original claims issue operation identity; byte equality cannot bind a copied call.
@@ -130,7 +145,21 @@ pub(super) fn invocations_for_operations(
         let placeholders = std::iter::repeat_n("?", batch.len())
             .collect::<Vec<_>>()
             .join(",");
-        let mut query = c.prepare(&format!("SELECT c.origin,c.origin_request_id,c.call_id,ri.position,ri.item_hash,i.json FROM claims c JOIN request_items ri ON ri.request_id=c.origin_request_id JOIN items i ON i.hash=ri.item_hash WHERE c.request_id=c.origin_request_id AND c.origin_request_id IN ({placeholders}) AND json_extract(i.json,'$.call_id')=c.call_id AND json_extract(i.json,'$.type') IN ('function_call','custom_tool_call') ORDER BY c.origin_request_id,ri.position"))?;
+        let mut query = c.prepare(&format!(
+            "SELECT c.origin,c.origin_request_id,c.call_id,ri.position,ri.item_hash,i.json,
+                EXISTS(SELECT 1 FROM claims other WHERE other.request_id=c.request_id
+                    AND other.origin_request_id=c.origin_request_id AND other.call_id=c.call_id
+                    AND other.origin<>c.origin),
+                (SELECT s.output_hash FROM claims s JOIN items o ON o.hash=s.output_hash
+                    WHERE s.origin=c.origin AND s.origin_request_id=c.origin_request_id
+                    AND s.call_id=c.call_id AND s.state='settled' LIMIT 1)
+             FROM claims c JOIN request_items ri ON ri.request_id=c.origin_request_id
+             JOIN items i ON i.hash=ri.item_hash
+             WHERE c.request_id=c.origin_request_id AND c.origin_request_id IN ({placeholders})
+             AND json_extract(i.json,'$.call_id')=c.call_id
+             AND json_extract(i.json,'$.type') IN ('function_call','custom_tool_call')
+             ORDER BY c.origin_request_id,ri.position"
+        ))?;
         let rows = query.query_map(rusqlite::params_from_iter(batch.iter()), |row| {
             Ok((
                 row.get::<_, String>(0)?,
@@ -139,10 +168,12 @@ pub(super) fn invocations_for_operations(
                 row.get::<_, i64>(3)?,
                 row.get::<_, String>(4)?,
                 row.get::<_, String>(5)?,
+                row.get::<_, bool>(6)?,
+                row.get::<_, Option<String>>(7)?,
             ))
         })?;
         for row in rows {
-            let (origin, request, call_id, position, hash, raw) = row?;
+            let (origin, request, call_id, position, hash, raw, competing_claim, settled) = row?;
             let operation = OperationId {
                 origin: serde_json::from_str(&origin)?,
                 request: RequestId(request),
@@ -165,6 +196,8 @@ pub(super) fn invocations_for_operations(
                 })?;
             let invocation = IssuedInvocation {
                 call,
+                competing_claim,
+                settled: settled.map(ItemHash),
                 occurrence: Origin {
                     request: operation.request.clone(),
                     position,

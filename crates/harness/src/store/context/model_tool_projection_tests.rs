@@ -262,6 +262,49 @@ fn pruning_requires_the_exact_durable_operation_and_preserves_native_ownership()
         candidate.item
     );
 
+    // Discovery ignores additional metadata on unrelated pairs. Explicitly
+    // selecting that same pair still checks the closed event schema.
+    store
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE events SET payload=json_set(payload,'$.extra',1) WHERE id=?1",
+            [wrong_annotation],
+        )
+        .unwrap();
+    assert_eq!(
+        store
+            .model_output_projection(operation)
+            .unwrap()
+            .unwrap()
+            .item,
+        candidate.item
+    );
+    assert!(matches!(
+        store.qualify_model_visible_item(occurrence, &wrong_selection),
+        Err(StoreError::Json(_))
+    ));
+    store
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE events SET payload=json_set(payload,'$.extra',1) WHERE id=?1",
+            [candidate.result_event],
+        )
+        .unwrap();
+    assert!(matches!(
+        store.project_retained_outputs(std::slice::from_ref(occurrence)),
+        Err(StoreError::Json(_))
+    ));
+    store
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE events SET payload=json_remove(payload,'$.extra') WHERE id=?1",
+            [candidate.result_event],
+        )
+        .unwrap();
+
     let mut forged = candidate.clone();
     forged.item.0["call_id"] = json!("other");
     assert!(matches!(
@@ -269,5 +312,176 @@ fn pruning_requires_the_exact_durable_operation_and_preserves_native_ownership()
         Err(StoreError::Context(ContextError::Replay(
             ContextReplayRejection::InvalidMembership
         )))
+    ));
+}
+
+#[test]
+fn retained_projection_batches_exact_issuers_and_refuses_stale_evidence() {
+    use crate::provider::OutputFormat;
+    use crate::store::output_publication::LEDGER_READS;
+    use crate::store::result_inspection::MODEL_EVENT_READS;
+    let store = Store::memory().unwrap();
+    let call = CallId("same-wire-id".into());
+    let identity = store.standalone_identity(AgentPath("/root".into()));
+    let mut heads = vec![RequestId("empty".into())];
+    store
+        .write_request(&heads[0], None, "/root", &[], Usage::default())
+        .unwrap();
+    let mut batch = Vec::new();
+    let mut expected = Vec::new();
+    for index in 0..128 {
+        let label = format!("projection-{index}");
+        let request = RequestId(label.clone());
+        store
+            .write_request(
+                &request,
+                heads.last(),
+                "/root",
+                &[Item(json!({
+                    "type":"function_call", "call_id":call.0, "name":"read", "arguments":"{}"
+                }))],
+                Usage::default(),
+            )
+            .unwrap();
+        let operation = store.claim(&call, &request).unwrap();
+        let format = if index == 2 {
+            OutputFormat::LegacyOpaque
+        } else {
+            OutputFormat::NativeReceiptV1
+        };
+        store
+            .write_job_output_with_format(
+                &operation,
+                ToolKind::Function,
+                &JobOutput::Completed(Ok(json!({"common":true}))),
+                format,
+            )
+            .unwrap();
+        store
+            .append_operation_output(&operation, &request, &request)
+            .unwrap();
+        let occurrence = request_occurrences(&store.lock().unwrap(), &request)
+            .unwrap()
+            .into_iter()
+            .find(|row| row.output_operation.as_ref() == Some(&operation))
+            .unwrap();
+        if index != 2 {
+            if index == 0 {
+                assert!(matches!(
+                    store.project_retained_outputs(std::slice::from_ref(&occurrence)),
+                    Err(StoreError::MissingModelOutputProjection { operation: missing }) if missing == operation
+                ));
+            }
+            store
+                .publish_model_output_projection(&operation, json!(label))
+                .unwrap();
+        }
+        expected.push(
+            store
+                .model_output_projection(&operation)
+                .unwrap()
+                .map(|candidate| {
+                    store
+                        .qualify_model_visible_item(&occurrence, &candidate)
+                        .unwrap()
+                        .into_parts()
+                }),
+        );
+        batch.push(occurrence);
+        heads.push(request);
+    }
+    assert_eq!(batch[0].item, batch[1].item);
+    assert_ne!(
+        expected[0].as_ref().unwrap().0,
+        expected[1].as_ref().unwrap().0
+    );
+    assert!(expected[2].is_none());
+    for count in [0, 10, 60, 128] {
+        LEDGER_READS.with(|reads| reads.set(0));
+        let history = store
+            .context_request_state(&heads[count], &identity)
+            .unwrap();
+        assert_eq!(LEDGER_READS.with(|reads| reads.get()), 1);
+        assert_eq!(history.history.len(), count * 2);
+        let outputs = history
+            .occurrences
+            .into_iter()
+            .flatten()
+            .filter(|row| row.output_operation.is_some())
+            .collect::<Vec<_>>();
+        assert_eq!(outputs, batch[..count]);
+        LEDGER_READS.with(|reads| reads.set(0));
+        MODEL_EVENT_READS.with(|reads| reads.set(0));
+        let projected = store.project_retained_outputs(&outputs).unwrap();
+        let batches = usize::from(count != 0);
+        assert_eq!(LEDGER_READS.with(|reads| reads.get()), batches);
+        assert_eq!(MODEL_EVENT_READS.with(|reads| reads.get()), batches);
+        assert_eq!(
+            projected
+                .into_iter()
+                .map(|row| row.map(CheckedModelItemProjection::into_parts))
+                .collect::<Vec<_>>(),
+            expected[..count],
+        );
+    }
+
+    let mut crossed = batch.clone();
+    crossed[0].origin = batch[1].origin.clone();
+    assert!(matches!(
+        store.project_retained_outputs(&crossed),
+        Err(StoreError::InconsistentOutputPublication { .. })
+    ));
+
+    // A retained publication and its annotation cannot substitute for the
+    // original settlement. With no matching claim there is nothing for
+    // the provider to select, even with retained events for that operation.
+    store
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE claims SET state='pending' WHERE request_id IN ('projection-2','projection-3')",
+            [],
+        )
+        .unwrap();
+    for row in &batch[2..4] {
+        assert!(
+            store
+                .model_output_projection(row.output_operation.as_ref().unwrap())
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .project_retained_outputs(std::slice::from_ref(row))
+                .unwrap()[0]
+                .is_none()
+        );
+    }
+    store
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE claims SET output_hash=?1 WHERE request_id='projection-1'",
+            [&batch[2].hash.0],
+        )
+        .unwrap();
+    assert!(matches!(
+        store.project_retained_outputs(&batch),
+        Err(StoreError::OperationOriginMismatch)
+    ));
+
+    let operation = batch[0].output_operation.as_ref().unwrap();
+    let foreign = store.standalone_identity(AgentPath("/foreign".into()));
+    store.lock().unwrap().execute(
+        "INSERT INTO claims(origin,origin_request_id,call_id,request_id,state) VALUES(?1,?2,?3,?2,'pending')",
+        params![serde_json::to_string(&foreign).unwrap(),operation.request.0,call.0],
+    ).unwrap();
+    assert!(matches!(
+        store.project_retained_outputs(&batch[..1]),
+        Err(StoreError::AmbiguousReplayCall { .. })
+    ));
+    assert!(matches!(
+        store.context_request_state(&operation.request, &operation.origin),
+        Err(StoreError::AmbiguousReplayCall { .. })
     ));
 }

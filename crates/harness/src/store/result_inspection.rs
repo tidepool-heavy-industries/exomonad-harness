@@ -89,8 +89,8 @@ impl Store {
         let mut connection = self.lock()?;
         connection.write_transaction(|tx| {
             if let Some(existing) = retained_candidates(tx, operation, &original)?.into_iter().next() {
-                if existing.item == candidate {
-                    return Ok(existing);
+                if existing.candidate.item == candidate {
+                    return Ok(existing.candidate);
                 }
                 return Err(StoreError::OperationOriginMismatch);
             }
@@ -146,59 +146,202 @@ impl Store {
     }
 }
 
-/// Recover a durable projection and authenticate it through the same owner used
-/// by provider requests. GUI and model readers share this exact projection.
+/// Both callback-selected annotations and Store-selected history use this
+/// same event pair and decoder. The request and call narrow the scan;
+/// only matching the complete operation and canonical item qualifies a row.
+const MODEL_EVENTS: &str =
+    "SELECT r.id,a.id,r.payload,a.payload,r.request_id,json_extract(r.payload,'$.operation.call')
+     FROM events a JOIN events r ON r.id=json_extract(a.payload,'$.ordinal')
+     WHERE a.kind='model_tool_annotation' AND r.kind='model_tool_result'
+     AND a.request_id=r.request_id";
+
+pub(super) struct RetainedCandidate {
+    candidate: ModelVisibleItemCandidate,
+    extra: Option<String>,
+}
+
+impl RetainedCandidate {
+    pub(super) fn checked_item(&self) -> Result<&Item> {
+        check_fields(self.extra.as_deref())?;
+        Ok(&self.candidate.item)
+    }
+}
+
+// Discovery tolerates historical metadata, including on older or unrelated
+// rows. Only the selected pair must satisfy the closed membership schema.
+fn check_fields(extra: Option<&str>) -> Result<()> {
+    if let Some(field) = extra {
+        return Err(StoreError::Json(serde::de::Error::custom(format!(
+            "unknown field `{field}` in selected model event"
+        ))));
+    }
+    Ok(())
+}
+
+struct ModelEvent {
+    result_event: i64,
+    annotation_event: i64,
+    original: String,
+    annotation: String,
+}
+
+impl ModelEvent {
+    fn read(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            result_event: row.get(0)?,
+            annotation_event: row.get(1)?,
+            original: row.get(2)?,
+            annotation: row.get(3)?,
+        })
+    }
+
+    fn authorize(
+        &self,
+        operation: &OperationId,
+        canonical: &Item,
+        selected: Option<&ModelVisibleItemCandidate>,
+    ) -> Result<Option<RetainedCandidate>> {
+        type Metadata = std::collections::BTreeMap<String, serde::de::IgnoredAny>;
+        #[derive(serde::Deserialize)]
+        struct Original {
+            operation: OperationId,
+            output: Item,
+            #[serde(flatten)]
+            extra: Metadata,
+        }
+        #[derive(serde::Deserialize)]
+        struct Annotation {
+            ordinal: i64,
+            annotation: crate::invocation::HookAnnotation,
+            #[serde(flatten)]
+            extra: Metadata,
+        }
+        let original: Original = serde_json::from_str(&self.original)?;
+        let annotation: Annotation = serde_json::from_str(&self.annotation)?;
+        let extra = original
+            .extra
+            .into_keys()
+            .chain(annotation.extra.into_keys())
+            .next();
+        if selected.is_some() {
+            check_fields(extra.as_deref())?;
+        }
+        if original.operation != *operation
+            || original.output != *canonical
+            || annotation.ordinal != self.result_event
+        {
+            return Ok(None);
+        }
+        let crate::invocation::HookAnnotation::Pruned { replacement, .. } = annotation.annotation
+        else {
+            return Ok(None);
+        };
+        let candidate = ModelVisibleItemCandidate {
+            item: Item::tool_output(
+                &operation.call,
+                output_kind(canonical)?,
+                &crate::turn::JobOutput::Completed(Ok(replacement)),
+            ),
+            result_event: self.result_event,
+            annotation_event: self.annotation_event,
+        };
+        if selected.is_some_and(|requested| requested.item != candidate.item) {
+            return Ok(None);
+        }
+        Ok(Some(RetainedCandidate { candidate, extra }))
+    }
+}
+
+pub(super) fn selected_candidate(
+    connection: &Connection,
+    operation: &OperationId,
+    canonical: &Item,
+    candidate: &ModelVisibleItemCandidate,
+) -> Result<Option<RetainedCandidate>> {
+    let row = connection.query_row(
+        &format!("{MODEL_EVENTS} AND r.request_id=?1 AND json_extract(r.payload,'$.operation.call')=?2
+            AND r.id=?3 AND a.id=?4"),
+        params![operation.request.0,operation.call.0,candidate.result_event,candidate.annotation_event],
+        ModelEvent::read,
+    ).optional()?;
+    let Some(row) = row else { return Ok(None) };
+    row.authorize(operation, canonical, Some(candidate))
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static MODEL_EVENT_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(super) struct RetainedEvents(std::collections::HashMap<(RequestId, CallId), Vec<ModelEvent>>);
+
+impl RetainedEvents {
+    pub(super) fn read<'a>(
+        connection: &Connection,
+        operations: impl IntoIterator<Item = &'a OperationId>,
+    ) -> Result<Self> {
+        let mut rows = std::collections::HashMap::new();
+        for operation in operations {
+            rows.entry((operation.request.clone(), operation.call.clone()))
+                .or_insert_with(Vec::new);
+        }
+        // Stay under SQLite's variable limit with two parameters per selected
+        // operation. Never decode unrelated event metadata in these requests.
+        let keys = rows.keys().cloned().collect::<Vec<_>>();
+        for chunk in keys.chunks(250) {
+            let values = std::iter::repeat_n("(?,?)", chunk.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let mut query = connection.prepare(&format!(
+                "{MODEL_EVENTS} AND (a.request_id,json_extract(r.payload,'$.operation.call'))
+                 IN (VALUES {values}) ORDER BY a.id DESC"
+            ))?;
+            let params = chunk
+                .iter()
+                .flat_map(|(request, call)| [&request.0, &call.0]);
+            #[cfg(test)]
+            MODEL_EVENT_READS.with(|reads| reads.set(reads.get() + 1));
+            let mut selected = query.query(rusqlite::params_from_iter(params))?;
+            while let Some(row) = selected.next()? {
+                let key = (RequestId(row.get(4)?), CallId(row.get(5)?));
+                rows.get_mut(&key)
+                    .ok_or(StoreError::OperationOriginMismatch)?
+                    .push(ModelEvent::read(row)?);
+            }
+        }
+        Ok(Self(rows))
+    }
+
+    pub(super) fn candidates(
+        &self,
+        operation: &OperationId,
+        canonical: &Item,
+    ) -> Result<Vec<RetainedCandidate>> {
+        self.0
+            .get(&(operation.request.clone(), operation.call.clone()))
+            .ok_or(StoreError::OperationOriginMismatch)?
+            .iter()
+            .filter_map(|row| row.authorize(operation, canonical, None).transpose())
+            .collect()
+    }
+}
+
 fn retained_candidates(
     connection: &Connection,
     operation: &OperationId,
     canonical: &Item,
-) -> Result<Vec<ModelVisibleItemCandidate>> {
-    let mut query = connection.prepare(
-        "SELECT r.id,a.id,r.payload,a.payload FROM events a JOIN events r ON r.id=json_extract(a.payload,'$.ordinal') WHERE a.kind='model_tool_annotation' AND r.kind='model_tool_result' AND r.request_id=?1 AND a.request_id=r.request_id AND json_extract(r.payload,'$.operation.call')=?2 ORDER BY a.id DESC"
-    )?;
-    let rows = query.query_map(params![operation.request.0, operation.call.0], |row| {
-        Ok((
-            row.get::<_, i64>(0)?,
-            row.get::<_, i64>(1)?,
-            row.get::<_, String>(2)?,
-            row.get::<_, String>(3)?,
-        ))
-    })?;
-    #[derive(serde::Deserialize)]
-    struct Original {
-        operation: OperationId,
-        output: Item,
+) -> Result<Vec<RetainedCandidate>> {
+    RetainedEvents::read(connection, [operation])?.candidates(operation, canonical)
+}
+
+pub(super) fn unprojected<T>(operation: &OperationId, canonical: &Item) -> Result<Option<T>> {
+    if canonical.output_format()? == crate::provider::OutputFormat::NativeReceiptV1 {
+        Err(StoreError::MissingModelOutputProjection {
+            operation: operation.clone(),
+        })
+    } else {
+        Ok(None)
     }
-    #[derive(serde::Deserialize)]
-    struct Annotation {
-        ordinal: i64,
-        annotation: crate::invocation::HookAnnotation,
-    }
-    let mut candidates = Vec::new();
-    for row in rows {
-        let (result_event, annotation_event, original, annotation) = row?;
-        let original: Original = serde_json::from_str(&original)?;
-        let annotation: Annotation = serde_json::from_str(&annotation)?;
-        if original.operation != *operation
-            || original.output != *canonical
-            || annotation.ordinal != result_event
-        {
-            continue;
-        }
-        if let crate::invocation::HookAnnotation::Pruned { replacement, .. } = annotation.annotation
-        {
-            candidates.push(ModelVisibleItemCandidate {
-                item: Item::tool_output(
-                    &operation.call,
-                    output_kind(canonical)?,
-                    &crate::turn::JobOutput::Completed(Ok(replacement)),
-                ),
-                result_event,
-                annotation_event,
-            });
-        }
-    }
-    Ok(candidates)
 }
 
 pub(super) fn model_output_projection(
@@ -206,25 +349,25 @@ pub(super) fn model_output_projection(
     operation: &OperationId,
     canonical: &Item,
 ) -> Result<Option<ModelVisibleItemCandidate>> {
-    let unprojected = || {
-        if canonical.output_format()? == crate::provider::OutputFormat::NativeReceiptV1 {
-            Err(StoreError::MissingModelOutputProjection {
-                operation: operation.clone(),
-            })
-        } else {
-            Ok(None)
-        }
-    };
     let candidates = retained_candidates(connection, operation, canonical)?;
     if candidates.is_empty() {
-        return unprojected();
+        return unprojected(operation, canonical);
     }
-    let published_request: Option<String> = connection.query_row(
-        "SELECT request_id FROM request_items WHERE output_operation=?1 ORDER BY request_id,position LIMIT 1",
-        [serde_json::to_string(operation)?], |row| row.get(0),
-    ).optional()?;
+    // An interrupted claimant's publication may sort before the settled
+    // one. Keep a mismatching publication distinguishable from no publication.
+    let published_request: Option<String> = connection
+        .query_row(
+            "SELECT request_id FROM request_items WHERE output_operation=?1
+         ORDER BY (item_hash=?2) DESC,request_id,position LIMIT 1",
+            params![
+                serde_json::to_string(operation)?,
+                Store::put_item_tx_hash(canonical)?.0
+            ],
+            |row| row.get(0),
+        )
+        .optional()?;
     let Some(published_request) = published_request else {
-        return unprojected();
+        return unprojected(operation, canonical);
     };
     let occurrence = context::request_occurrences(connection, &RequestId(published_request))?
         .into_iter()
@@ -232,19 +375,38 @@ pub(super) fn model_output_projection(
     let Some(occurrence) = occurrence else {
         return Err(StoreError::OperationOriginMismatch);
     };
+    context::validate_canonical_history(connection, std::slice::from_ref(&occurrence))?;
     for candidate in candidates {
-        match context::qualify_model_visible_item(connection, &occurrence, &candidate) {
-            Ok(_) => return Ok(Some(candidate)),
+        match context::apply_model_candidate(&occurrence, &candidate) {
+            Ok(_) => return Ok(Some(candidate.candidate)),
             Err(StoreError::Context(crate::context::ContextError::Replay(
                 crate::context::ContextReplayRejection::InvalidMembership,
             ))) => continue,
             Err(error) => return Err(error),
         }
     }
-    unprojected()
+    unprojected(operation, canonical)
 }
 
 impl Store {
+    pub(crate) fn model_output_for_item(
+        &self,
+        request: &RequestId,
+        item: &Item,
+    ) -> Result<Option<ModelVisibleItemCandidate>> {
+        let Some(call) = item.0["call_id"]
+            .as_str()
+            .filter(|_| super::output_publication::is_tool_output(item))
+        else {
+            return Ok(None);
+        };
+        let Some(operation) = self.recorded_operation_for_request(request, &CallId(call.into()))?
+        else {
+            return Ok(None);
+        };
+        self.model_output_projection(&operation)
+    }
+
     /// The existing exact operation's certified ordinary presentation, if any.
     pub fn model_output_projection(
         &self,
