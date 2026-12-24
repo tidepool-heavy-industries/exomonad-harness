@@ -228,6 +228,16 @@ pub(crate) struct Occurrence {
     pub overlays: Vec<ContextTextOverlay>,
 }
 
+impl Occurrence {
+    /// An occurrence-local body already supplies the model presentation.
+    /// Replaying the operation's default would silently undo a context edit.
+    pub(crate) fn has_tool_text_edit(&self) -> bool {
+        self.overlays
+            .iter()
+            .any(|overlay| matches!(overlay.selector, ContextTextSelector::ToolResultText))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub(crate) struct Origin {
     pub request: RequestId,

@@ -425,6 +425,35 @@ fn retained_projection_batches_exact_issuers_and_refuses_stale_evidence() {
         );
     }
 
+    // One operation can be retained twice with different visible bodies.
+    // Its ordinary presenter must never overwrite an explicit local edit.
+    let mut edited = batch[0].clone();
+    set_overlay(
+        &mut edited,
+        &ContextTextSelector::ToolResultText,
+        "reading note",
+    )
+    .unwrap();
+    let mixed = store
+        .project_retained_outputs(&[batch[0].clone(), edited.clone()])
+        .unwrap();
+    assert!(mixed[0].is_some());
+    assert!(mixed[1].is_none());
+    assert_eq!(project_bodies(&edited).unwrap().0["output"], "reading note");
+    assert_eq!(edited.item, batch[0].item);
+
+    MODEL_EVENT_READS.with(|reads| reads.set(0));
+    let edited_only = store
+        .project_retained_outputs(std::slice::from_ref(&edited))
+        .unwrap();
+    assert!(edited_only[0].is_none());
+    assert_eq!(MODEL_EVENT_READS.with(|reads| reads.get()), 0);
+    edited.origin = batch[1].origin.clone();
+    assert!(matches!(
+        store.project_retained_outputs(&[edited]),
+        Err(StoreError::InconsistentOutputPublication { .. })
+    ));
+
     let mut crossed = batch.clone();
     crossed[0].origin = batch[1].origin.clone();
     assert!(matches!(

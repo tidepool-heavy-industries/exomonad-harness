@@ -522,6 +522,108 @@ mod tests {
     }
 
     #[test]
+    fn conversation_history_preserves_turn_owners_after_context_edit() {
+        use crate::{
+            context::{ContextBlock, ContextCommit, ContextDraft, ContextProjectionTarget},
+            store::EmbeddedModelResponseState,
+            transport::{ResponsesProtocol, ResponsesRequest, ResponsesRoute, ResponsesTurn},
+            turn::JobOutput,
+        };
+        let store = Store::memory().unwrap();
+        let host = identity();
+        store.bind_embedded_actor(&host, None).unwrap();
+        let before = RequestId("before".into());
+        let edit = RequestId("editing".into());
+        let input = Item::user_text("original");
+        store
+            .write_embedded_request(
+                &host,
+                &before,
+                None,
+                std::slice::from_ref(&input),
+                Usage::default(),
+            )
+            .unwrap();
+        store
+            .write_embedded_request(&host, &edit, Some(&before), &[], Usage::default())
+            .unwrap();
+        let call = Item(serde_json::json!({
+            "type":"function_call", "call_id":"trim", "name":"browse", "arguments":"{}"
+        }));
+        store
+            .record_replay_turn_for_target(
+                &edit,
+                &ResponsesRequest {
+                    input: vec![input],
+                    instructions: "test".into(),
+                    tools: vec![].into(),
+                    tools_allowed: None,
+                    model: "mock".into(),
+                    pinned_effort: crate::model::Effort::Low,
+                    session_id: "test".into(),
+                    prompt_cache_comparison: None,
+                },
+                &ResponsesTurn {
+                    response_id: "editor-response".into(),
+                    items: vec![call.clone()],
+                    usage: Default::default(),
+                },
+                ResponsesRoute::ChatGptPlan,
+                ResponsesProtocol::Standard,
+            )
+            .unwrap();
+        let operation = store.claim(&CallId("trim".into()), &edit).unwrap();
+        store
+            .initialize_context_target(
+                &operation.origin,
+                &ContextProjectionTarget {
+                    model: "mock".into(),
+                    route: ResponsesRoute::ChatGptPlan,
+                    protocol: ResponsesProtocol::Standard,
+                    native_transport: None,
+                },
+            )
+            .unwrap();
+        let snapshot = store.begin_context(&operation, &edit).unwrap();
+        let mut document = snapshot.document.clone();
+        let ContextBlock::Text { text, .. } = &mut document.blocks[0] else {
+            panic!("user input")
+        };
+        *text = "curated".into();
+        let receipt = store
+            .commit_context(ContextCommit {
+                snapshot: &snapshot,
+                draft: &ContextDraft {
+                    document,
+                    next_effort: None,
+                    next_model: None,
+                },
+                output: &JobOutput::Completed(Ok(serde_json::json!("page"))),
+                pending: &[],
+            })
+            .unwrap();
+        assert_ne!(receipt.head, edit);
+
+        let reflected = store.embedded_conversation_history(&host).unwrap();
+        assert_eq!(reflected.head, Some(receipt.head.clone()));
+        assert_eq!(
+            reflected.responses[&receipt.head],
+            EmbeddedModelResponseState::Unknown
+        );
+        assert_eq!(reflected.history[0].0, before);
+        assert_eq!(reflected.history[0].2, Item::user_text("curated"));
+        assert_eq!(reflected.history[1].0, edit);
+        assert_eq!(reflected.history[1].2, call);
+        assert_eq!(reflected.history[2].0, edit);
+        assert_eq!(
+            reflected.responses[&edit],
+            EmbeddedModelResponseState::Completed {
+                response_id: Some("editor-response".into()),
+            }
+        );
+    }
+
+    #[test]
     fn conversation_history_does_not_treat_a_pending_compaction_cut_as_a_model_response() {
         let store = Store::memory().unwrap();
         let identity = identity();

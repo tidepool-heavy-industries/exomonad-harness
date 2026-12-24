@@ -4712,6 +4712,12 @@ impl<A: Auth, P: Provider + 'static, C: ResponsesTransport> Engine<A, P, C> {
                 .as_ref()
                 .and_then(|occurrence| occurrence.output_operation.as_ref())
                 .map_or(request, |operation| &operation.request);
+            if occurrence
+                .as_ref()
+                .is_some_and(|row| row.has_tool_text_edit())
+            {
+                continue;
+            }
             let Some(candidate) = provider.model_visible_item(issuing_request, item)? else {
                 continue;
             };

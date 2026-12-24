@@ -505,6 +505,7 @@ impl Store {
                 tx,
                 occurrences
                     .iter()
+                    .filter(|row| !row.has_tool_text_edit())
                     .filter_map(|row| row.output_operation.as_ref()),
             )?;
             occurrences
@@ -526,6 +527,9 @@ impl Store {
                             return Ok(None);
                         }
                         return Err(StoreError::OperationOriginMismatch);
+                    }
+                    if occurrence.has_tool_text_edit() {
+                        return Ok(None);
                     }
                     for candidate in events.candidates(operation, canonical)? {
                         match apply_model_candidate(occurrence, &candidate) {
@@ -1866,6 +1870,31 @@ pub(super) fn publish_recovery_projection(
     Ok((replacement, receipt))
 }
 
+/// A context commit stores many turns under a single synthetic head. Keep
+/// the original delivery turn of each local item, even across a binding
+/// transfer. Inherited items must not import another actor's response events.
+fn reflected_request(
+    c: &Connection,
+    host: &crate::embedding::HostIdentity,
+    occurrence: &Occurrence,
+) -> Result<RequestId> {
+    let source = &occurrence.origin;
+    if source.request != occurrence.request {
+        let local: bool = c.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM requests r JOIN request_items i ON i.request_id=r.id
+             WHERE r.id=?1 AND r.branch=?2 AND r.embedded_run=?3 AND r.embedded_incarnation IS NOT NULL
+             AND i.position=?4 AND i.item_hash=?5)",
+        )?.query_row(
+            params![source.request.0, host.actor.0, host.run, source.position, source.hash.0],
+            |row| row.get(0),
+        )?;
+        if local {
+            return Ok(source.request.clone());
+        }
+    }
+    Ok(occurrence.request.clone())
+}
+
 impl Store {
     /// Bind the next provider projection to the actual transport selection.
     pub fn initialize_context_target(
@@ -2083,7 +2112,7 @@ impl Store {
             Some(head) => {
                 let retained = history(tx, head, true)?;
                 retained.iter().map(|occurrence| {
-                    let model_item = occurrence.output_operation.as_ref().map(|operation| {
+                    let model_item = occurrence.output_operation.as_ref().filter(|_| !occurrence.has_tool_text_edit()).map(|operation| {
                         super::result_inspection::model_output_projection(tx, operation, &occurrence.item)
                     }).transpose()?.flatten();
                     let item = match model_item {
@@ -2095,7 +2124,7 @@ impl Store {
                     } else {
                         occurrence.hash.clone()
                     };
-                    Ok((occurrence.request.clone(), hash, item))
+                    Ok((reflected_request(tx, host, occurrence)?, hash, item))
                 }).collect::<Result<Vec<_>>>()?
             },
             None => Vec::new(),
