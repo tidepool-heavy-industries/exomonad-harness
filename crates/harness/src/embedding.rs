@@ -1133,6 +1133,16 @@ impl Provider for PinnedProvider {
     ) -> crate::hooks::BeforeRequestResult {
         self.surface.dispatcher.before_request(plan).await
     }
+    fn has_after_turn(&self) -> bool {
+        self.surface.dispatcher.has_after_turn()
+    }
+    async fn after_turn(
+        &self,
+        turn: crate::hooks::CompletedTurn<'_>,
+        cancellation: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<(), ProviderError> {
+        self.surface.dispatcher.after_turn(turn, cancellation).await
+    }
     async fn complete_call(
         &self,
         name: &str,

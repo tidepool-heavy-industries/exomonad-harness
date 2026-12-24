@@ -1,7 +1,25 @@
-//! Typed before-request hook contract.
+//! Typed inference hooks. Transport attempts and completed turns have different lifetimes.
 use crate::{item::Item, model::Effort};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+/// Engine's next action for this run, independent of any subsequent mailbox wake.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TurnDisposition {
+    Continue,
+    Finish,
+}
+
+/// One live response at its synchronous settlement boundary. This request
+/// identifies the original model response even if a tool changed the head.
+/// Items are the response itself. Tool outputs belong to each exact operation.
+#[derive(Clone, Copy, Debug)]
+pub struct CompletedTurn<'a> {
+    pub origin: &'a crate::model::ConversationIdentity,
+    pub request: &'a crate::model::RequestId,
+    pub items: &'a [Item],
+    pub disposition: TurnDisposition,
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RequestPlan {

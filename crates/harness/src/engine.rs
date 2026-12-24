@@ -23,6 +23,7 @@ use crate::{
         ServerCompactFuture, ToolName, TypedTurnFuture,
     },
     finalize::{FINALIZE_TOOL_NAME, FinalizeError, FinalizeParser},
+    hooks::{CompletedTurn, TurnDisposition},
     item::{Item, ItemHash, ToolCall, ToolExecution, ToolInput, ToolKind},
     mailbox::{DurableMailboxWake, Envelope, MailboxSignal, MessageChannel},
     model::{AgentPath, CallId, ConversationIdentity, Effort, OperationId, RequestId},
@@ -2451,193 +2452,217 @@ impl<A: Auth, P: Provider + 'static, C: ResponsesTransport> Engine<A, P, C> {
                 Ok(terminal) => terminal,
                 Err(error) => return Err(error),
             };
-            if activation_terminal {
-                // The native request owner already settled this exact
-                // activation. Retain ready output, but leave successor-activation
-                // inbox envelopes for the next owner-issued request snapshot.
-                self.persist_settled(pending, &parent).await?;
+            let disposition = 'settlement: {
+                if activation_terminal {
+                    // The native request owner already settled this exact
+                    // activation. Retain ready output, but leave successor-activation
+                    // inbox envelopes for the next owner-issued request snapshot.
+                    self.persist_settled(pending, &parent).await?;
+                    break 'settlement TurnDisposition::Finish;
+                }
+
+                let had_inline_wait = !inline_settled.is_empty();
+                for (_, _, barrier, _) in &inline_settled {
+                    if let Err(error) = self
+                        .await_replay_barrier(
+                            barrier,
+                            ReplayBarrierStage::BeforeWait,
+                            pending,
+                            &parent,
+                            &mut cancellation,
+                        )
+                        .await
+                    {
+                        return Err(error);
+                    }
+                }
+
+                let mut settled_this_turn = match self.persist_settled(pending, &parent).await {
+                    Ok(settled) => settled,
+                    Err(error) => return Err(error),
+                };
+
+                // Retained builtin output follows every model Item and the ready
+                // job drain, matching the live wait boundary's history order.
+                for (operation, continuation, barrier, commit) in inline_settled {
+                    if commit.is_some() && settled_this_turn.operations != barrier.before {
+                        return Err(EngineError::ClaimRecoveryConflict(operation.call.0.clone()));
+                    }
+                    let item = self
+                        .publish_wait_output(&parent, &operation, continuation)
+                        .await?;
+                    let recorded_wait = commit.is_some();
+                    if let Some(commit) = commit {
+                        commit.commit(&operation, &item)?;
+                    }
+                    if let Err(error) = self.acknowledge_output(&operation).await {
+                        return Err(error);
+                    }
+                    if let Err(error) = self
+                        .await_replay_barrier(
+                            &barrier,
+                            ReplayBarrierStage::AfterWait,
+                            pending,
+                            &parent,
+                            &mut cancellation,
+                        )
+                        .await
+                    {
+                        return Err(error);
+                    }
+                    match self.persist_settled(pending, &parent).await {
+                        Ok(settled) => {
+                            if recorded_wait && settled.operations != barrier.after {
+                                return Err(EngineError::ClaimRecoveryConflict(
+                                    operation.call.0.clone(),
+                                ));
+                            }
+                            settled_this_turn.extend(settled)
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+
+                if let Some(wait_call_id) = wait_call {
+                    let result = if let Some(call_id) = settled_this_turn.operations.first() {
+                        WaitAgentResultExact {
+                            call_outputs: Vec::new(),
+                            resumed_by: WaitResumeExact::Job(call_id.clone()),
+                        }
+                    } else {
+                        match self
+                            .wait_for_resume(
+                                pending,
+                                envelopes,
+                                &mut cancellation,
+                                WaitSelection::AllResults,
+                            )
+                            .await
+                        {
+                            Ok(result) => result,
+                            Err(error) => return Err(error),
+                        }
+                    };
+                    let cancelled = matches!(&result.resumed_by, WaitResumeExact::Cancelled);
+                    let wait_operation = OperationId {
+                        origin: self.origin.clone(),
+                        request: parent.clone(),
+                        call: wait_call_id,
+                    };
+                    if let Err(error) = self
+                        .persist_wait_result(
+                            pending,
+                            &parent,
+                            Some(&wait_operation),
+                            result,
+                            &settled_this_turn.operations,
+                            admit_inbox,
+                        )
+                        .await
+                    {
+                        return Err(error);
+                    }
+                    if cancelled {
+                        return Err(EngineError::Cancelled {
+                            head_request: Some(parent.clone()),
+                        });
+                    }
+                } else if !had_inline_wait
+                    && is_final(&turn, finalize_schema.is_some(), response_finality)
+                    && pending
+                        .iter()
+                        .any(|call| call.completion == PendingCompletion::BlocksCompletion)
+                    && !settled_this_turn.requires_observation
+                {
+                    let result = match self
+                        .wait_for_resume(
+                            pending,
+                            envelopes,
+                            &mut cancellation,
+                            WaitSelection::BlockingResults,
+                        )
+                        .await
+                    {
+                        Ok(result) => result,
+                        Err(error) => return Err(error),
+                    };
+                    if matches!(&result.resumed_by, WaitResumeExact::Cancelled) {
+                        return Err(EngineError::Cancelled {
+                            head_request: Some(parent.clone()),
+                        });
+                    }
+                    if let Err(error) = self
+                        .persist_wait_result(pending, &parent, None, result, &[], admit_inbox)
+                        .await
+                    {
+                        return Err(error);
+                    }
+                } else if !had_inline_wait
+                    && !had_sync_calls
+                    && !settled_this_turn.requires_observation
+                    && is_final(&turn, finalize_schema.is_some(), response_finality)
+                    && !pending
+                        .iter()
+                        .any(|call| call.completion == PendingCompletion::BlocksCompletion)
+                {
+                    if let Some(schema) = finalize_schema {
+                        let calls: Vec<_> = turn
+                            .items
+                            .iter()
+                            .filter(|item| is_finalize_call(item))
+                            .collect();
+                        if calls.len() != 1 {
+                            return Err(EngineError::InvalidFinalizeCount);
+                        }
+                        FinalizeParser::new().parse_completed_with_result_schema(
+                            calls[0],
+                            &schema["parameters"]["properties"]["result"],
+                        )?;
+                    }
+                    break 'settlement TurnDisposition::Finish;
+                } else if turn_call_ids.is_empty()
+                    && pending.is_empty()
+                    && !settled_this_turn.requires_observation
+                {
+                    return Err(EngineError::MissingFinal);
+                }
+                TurnDisposition::Continue
+            };
+
+            if !self.bounded_invocation && request_provider.has_after_turn() {
+                // Synchronous calls with async scheduling normally settle at
+                // the next inference barrier. The hook observes them too.
+                self.settle_synchronous_calls(pending, &parent, &mut cancellation)
+                    .await?;
+                if *cancellation.borrow() {
+                    return Err(EngineError::Cancelled {
+                        head_request: Some(parent),
+                    });
+                }
+                request_provider
+                    .after_turn(
+                        CompletedTurn {
+                            origin: &self.origin,
+                            request: provider_request.request_id(),
+                            items: &turn.items,
+                            disposition,
+                        },
+                        cancellation.clone(),
+                    )
+                    .await?;
+                if *cancellation.borrow() {
+                    return Err(EngineError::Cancelled {
+                        head_request: Some(parent),
+                    });
+                }
+            }
+            if disposition == TurnDisposition::Finish {
                 let transcript = self.read_history(&parent).await?;
                 return Ok(EngineCompletion {
                     turn,
                     transcript,
                     head_request: parent,
                 });
-            }
-
-            let had_inline_wait = !inline_settled.is_empty();
-            for (_, _, barrier, _) in &inline_settled {
-                if let Err(error) = self
-                    .await_replay_barrier(
-                        barrier,
-                        ReplayBarrierStage::BeforeWait,
-                        pending,
-                        &parent,
-                        &mut cancellation,
-                    )
-                    .await
-                {
-                    return Err(error);
-                }
-            }
-
-            let mut settled_this_turn = match self.persist_settled(pending, &parent).await {
-                Ok(settled) => settled,
-                Err(error) => return Err(error),
-            };
-
-            // Retained builtin output follows every model Item and the ready
-            // job drain, matching the live wait boundary's history order.
-            for (operation, continuation, barrier, commit) in inline_settled {
-                if commit.is_some() && settled_this_turn.operations != barrier.before {
-                    return Err(EngineError::ClaimRecoveryConflict(operation.call.0.clone()));
-                }
-                let item = self
-                    .publish_wait_output(&parent, &operation, continuation)
-                    .await?;
-                let recorded_wait = commit.is_some();
-                if let Some(commit) = commit {
-                    commit.commit(&operation, &item)?;
-                }
-                if let Err(error) = self.acknowledge_output(&operation).await {
-                    return Err(error);
-                }
-                if let Err(error) = self
-                    .await_replay_barrier(
-                        &barrier,
-                        ReplayBarrierStage::AfterWait,
-                        pending,
-                        &parent,
-                        &mut cancellation,
-                    )
-                    .await
-                {
-                    return Err(error);
-                }
-                match self.persist_settled(pending, &parent).await {
-                    Ok(settled) => {
-                        if recorded_wait && settled.operations != barrier.after {
-                            return Err(EngineError::ClaimRecoveryConflict(
-                                operation.call.0.clone(),
-                            ));
-                        }
-                        settled_this_turn.extend(settled)
-                    }
-                    Err(error) => return Err(error),
-                }
-            }
-
-            if let Some(wait_call_id) = wait_call {
-                let result = if let Some(call_id) = settled_this_turn.operations.first() {
-                    WaitAgentResultExact {
-                        call_outputs: Vec::new(),
-                        resumed_by: WaitResumeExact::Job(call_id.clone()),
-                    }
-                } else {
-                    match self
-                        .wait_for_resume(
-                            pending,
-                            envelopes,
-                            &mut cancellation,
-                            WaitSelection::AllResults,
-                        )
-                        .await
-                    {
-                        Ok(result) => result,
-                        Err(error) => return Err(error),
-                    }
-                };
-                let cancelled = matches!(&result.resumed_by, WaitResumeExact::Cancelled);
-                let wait_operation = OperationId {
-                    origin: self.origin.clone(),
-                    request: parent.clone(),
-                    call: wait_call_id,
-                };
-                if let Err(error) = self
-                    .persist_wait_result(
-                        pending,
-                        &parent,
-                        Some(&wait_operation),
-                        result,
-                        &settled_this_turn.operations,
-                        admit_inbox,
-                    )
-                    .await
-                {
-                    return Err(error);
-                }
-                if cancelled {
-                    return Err(EngineError::Cancelled {
-                        head_request: Some(parent.clone()),
-                    });
-                }
-            } else if !had_inline_wait
-                && is_final(&turn, finalize_schema.is_some(), response_finality)
-                && pending
-                    .iter()
-                    .any(|call| call.completion == PendingCompletion::BlocksCompletion)
-                && !settled_this_turn.requires_observation
-            {
-                let result = match self
-                    .wait_for_resume(
-                        pending,
-                        envelopes,
-                        &mut cancellation,
-                        WaitSelection::BlockingResults,
-                    )
-                    .await
-                {
-                    Ok(result) => result,
-                    Err(error) => return Err(error),
-                };
-                if matches!(&result.resumed_by, WaitResumeExact::Cancelled) {
-                    return Err(EngineError::Cancelled {
-                        head_request: Some(parent.clone()),
-                    });
-                }
-                if let Err(error) = self
-                    .persist_wait_result(pending, &parent, None, result, &[], admit_inbox)
-                    .await
-                {
-                    return Err(error);
-                }
-            } else if !had_inline_wait
-                && !had_sync_calls
-                && !settled_this_turn.requires_observation
-                && is_final(&turn, finalize_schema.is_some(), response_finality)
-                && !pending
-                    .iter()
-                    .any(|call| call.completion == PendingCompletion::BlocksCompletion)
-            {
-                if let Some(schema) = finalize_schema {
-                    let calls: Vec<_> = turn
-                        .items
-                        .iter()
-                        .filter(|item| is_finalize_call(item))
-                        .collect();
-                    if calls.len() != 1 {
-                        return Err(EngineError::InvalidFinalizeCount);
-                    }
-                    FinalizeParser::new().parse_completed_with_result_schema(
-                        calls[0],
-                        &schema["parameters"]["properties"]["result"],
-                    )?;
-                }
-                // Read the durable parent chain only after every item/output
-                // from this final turn has been persisted.
-                let transcript = match self.read_history(&parent).await {
-                    Ok(history) => history,
-                    Err(error) => return Err(error),
-                };
-                return Ok(EngineCompletion {
-                    turn,
-                    transcript,
-                    head_request: parent,
-                });
-            } else if turn_call_ids.is_empty()
-                && pending.is_empty()
-                && !settled_this_turn.requires_observation
-            {
-                return Err(EngineError::MissingFinal);
             }
 
             let next_id = RequestId(uuid::Uuid::new_v4().to_string());

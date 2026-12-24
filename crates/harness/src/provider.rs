@@ -630,6 +630,24 @@ pub trait Provider: Send + Sync {
     async fn before_request(&self, _plan: &RequestPlanView<'_>) -> BeforeRequestResult {
         BeforeRequestResult::default()
     }
+
+    /// Opt in on the issuing request snapshot. Disabled hooks never build a future.
+    fn has_after_turn(&self) -> bool {
+        false
+    }
+
+    /// Run once on live completion, after synchronous tools and before the
+    /// next inference or final return. Recovery never replays this callback.
+    /// Observe cancellation and settle owned work before returning. Handle
+    /// isolated policy failures locally; return Err if continuation is unsafe.
+    async fn after_turn(
+        &self,
+        _turn: crate::hooks::CompletedTurn<'_>,
+        _cancellation: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<(), ProviderError> {
+        Ok(())
+    }
+
     async fn call(&self, name: &str, args: Value) -> Result<Value, ProviderError>;
     /// Context-aware entry point. Existing providers remain source-compatible;
     /// providers which emit progress may override this method.
