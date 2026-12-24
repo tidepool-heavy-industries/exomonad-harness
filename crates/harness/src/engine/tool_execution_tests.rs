@@ -20,13 +20,47 @@ impl Auth for Offline {
         panic!("offline test")
     }
 }
+#[derive(Debug)]
+struct ObservedTurn {
+    origin: ConversationIdentity,
+    request: RequestId,
+    items: Vec<Item>,
+    disposition: TurnDisposition,
+    cancellation: watch::Receiver<bool>,
+    release: tokio::sync::oneshot::Sender<()>,
+}
 struct ControlledHost {
+    observed: std::sync::OnceLock<tokio::sync::mpsc::UnboundedSender<ObservedTurn>>,
     started: tokio::sync::mpsc::UnboundedSender<String>,
     slow: Semaphore,
     fast: Semaphore,
 }
 #[async_trait::async_trait]
 impl Provider for ControlledHost {
+    fn has_after_turn(&self) -> bool {
+        self.observed.get().is_some()
+    }
+    async fn after_turn(
+        &self,
+        turn: CompletedTurn<'_>,
+        cancellation: watch::Receiver<bool>,
+    ) -> Result<(), ProviderError> {
+        let (release, released) = tokio::sync::oneshot::channel();
+        self.observed
+            .get()
+            .expect("disabled hook ran")
+            .send(ObservedTurn {
+                origin: turn.origin.clone(),
+                request: turn.request.clone(),
+                items: turn.items.to_vec(),
+                disposition: turn.disposition,
+                cancellation,
+                release,
+            })
+            .unwrap();
+        released.await.unwrap();
+        Ok(())
+    }
     fn tools(&self) -> Vec<serde_json::Value> {
         vec![]
     }
@@ -113,6 +147,7 @@ fn setup(
 ) {
     let (started, started_rx) = tokio::sync::mpsc::unbounded_channel();
     let host = Arc::new(ControlledHost {
+        observed: Default::default(),
         started,
         slow: Semaphore::new(0),
         fast: Semaphore::new(0),
@@ -262,6 +297,119 @@ async fn mixed_calls_start_concurrently_and_wait_only_for_synchronous_results() 
         .unwrap()
         .unwrap()
         .unwrap();
+}
+
+#[tokio::test]
+async fn after_turn_observes_synchronous_outputs_before_continuation_and_excludes_background_work()
+{
+    let items = vec![
+        call("slow", false, Some(true)),
+        call("fast", true, Some(false)),
+    ];
+    let (engine, host, mut started, requests, mut requested) =
+        setup(vec![turn(items.clone()), final_turn(), final_turn()]);
+    let (send, mut observations) = tokio::sync::mpsc::unbounded_channel();
+    host.observed.set(send).unwrap();
+    let store = engine.store.clone();
+    let (_cancel, cancellation) = watch::channel(false);
+    let (_mail, mail) = tokio::sync::mpsc::unbounded_channel::<Envelope>();
+    let running = tokio::spawn(async move { engine.run(None, vec![], cancellation, mail).await });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        next_request(&mut requested).await;
+        started.recv().await.unwrap();
+        started.recv().await.unwrap();
+        assert!(observations.try_recv().is_err());
+        host.fast.add_permits(1);
+        let first = observations.recv().await.unwrap();
+        assert_eq!(first.disposition, TurnDisposition::Continue);
+        assert_eq!(first.items, items);
+        assert_eq!(
+            store
+                .recorded_response(&first.request)
+                .unwrap()
+                .unwrap()
+                .items,
+            items
+        );
+        let result = |id: &str| {
+            store
+                .replay_output_operation(&OperationId {
+                    origin: first.origin.clone(),
+                    request: first.request.clone(),
+                    call: CallId(id.into()),
+                })
+                .unwrap()
+        };
+        assert!(result("original-fast").is_some());
+        assert!(result("original-slow").is_none());
+        assert_eq!(requests.lock().unwrap().len(), 1);
+        first.release.send(()).unwrap();
+        next_request(&mut requested).await;
+        host.slow.add_permits(1);
+        let second = observations.recv().await.unwrap();
+        assert_ne!(second.request, first.request);
+        assert_eq!(second.disposition, TurnDisposition::Continue);
+        second.release.send(()).unwrap();
+        next_request(&mut requested).await;
+        let last = observations.recv().await.unwrap();
+        assert_eq!(last.disposition, TurnDisposition::Finish);
+        assert_eq!(last.items, final_turn().items);
+        last.release.send(()).unwrap();
+        assert_eq!(running.await.unwrap().unwrap().head_request, last.request);
+        assert!(observations.try_recv().is_err());
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn after_turn_cancellation_awaits_provider_cleanup() {
+    let (engine, host, _, requests, _requested) = setup(vec![final_turn()]);
+    let (send, mut observations) = tokio::sync::mpsc::unbounded_channel();
+    host.observed.set(send).unwrap();
+    let (cancel, cancellation) = watch::channel(false);
+    let (_mail, mail) = tokio::sync::mpsc::unbounded_channel::<Envelope>();
+    let running = tokio::spawn(async move { engine.run(None, vec![], cancellation, mail).await });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut hook = observations.recv().await.unwrap();
+        cancel.send(true).unwrap();
+        hook.cancellation.changed().await.unwrap();
+        assert!(*hook.cancellation.borrow());
+        assert!(!running.is_finished());
+        hook.release.send(()).unwrap();
+        assert!(matches!(
+            running.await.unwrap(),
+            Err(EngineError::Cancelled { .. })
+        ));
+        assert_eq!(requests.lock().unwrap().len(), 1);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn after_turn_excludes_bounded_calls_and_transport_failures() {
+    for bounded in [true, false] {
+        let (engine, host, _, _, _requested) =
+            setup(if bounded { vec![final_turn()] } else { vec![] });
+        let (send, mut observations) = tokio::sync::mpsc::unbounded_channel();
+        host.observed.set(send).unwrap();
+        let engine = if bounded {
+            engine.bounded_invocation()
+        } else {
+            engine
+        };
+        let (_cancel, cancellation) = watch::channel(false);
+        let (_mail, mail) = tokio::sync::mpsc::unbounded_channel::<Envelope>();
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            engine.run(None, vec![], cancellation, mail),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.is_ok(), bounded);
+        assert!(observations.try_recv().is_err());
+    }
 }
 
 #[test]

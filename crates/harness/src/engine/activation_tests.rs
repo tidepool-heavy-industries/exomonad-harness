@@ -11,7 +11,10 @@ struct Offline;
 impl Auth for Offline {
     fn admission(
         &self,
-    ) -> std::result::Result<crate::transport::NativeTransportAdmission, crate::transport::TransportError> {
+    ) -> std::result::Result<
+        crate::transport::NativeTransportAdmission,
+        crate::transport::TransportError,
+    > {
         crate::transport::NativeTransportAdmission::chatgpt_plan(std::path::PathBuf::from(
             "/offline/synthetic-credential",
         ))
@@ -45,6 +48,7 @@ impl ResponsesTransport for Script {
     }
 }
 struct NativeFacts {
+    observed_turns: Vec<(RequestActivation, RequestId, TurnDisposition)>,
     current: RequestActivation,
     settled: Vec<RequestActivation>,
     terminals: Vec<InvocationTerminal>,
@@ -82,6 +86,21 @@ impl Provider for Host {
 }
 #[async_trait::async_trait]
 impl Provider for Snapshot {
+    fn has_after_turn(&self) -> bool {
+        true
+    }
+    async fn after_turn(
+        &self,
+        turn: CompletedTurn<'_>,
+        _cancellation: watch::Receiver<bool>,
+    ) -> Result<(), ProviderError> {
+        self.host.facts.lock().unwrap().observed_turns.push((
+            self.activation.clone(),
+            turn.request.clone(),
+            turn.disposition,
+        ));
+        Ok(())
+    }
     fn tools(&self) -> Vec<Value> {
         vec![]
     }
@@ -226,6 +245,7 @@ fn engine(
 ) {
     let store = Arc::new(Store::memory().unwrap());
     let facts = Arc::new(Mutex::new(NativeFacts {
+        observed_turns: vec![],
         current: RequestActivation::new(),
         settled: vec![],
         terminals: vec![],
@@ -329,6 +349,15 @@ async fn sync_then_reply_accepts_completed_unread_and_commits_context_before_sto
             .unwrap()
             .is_some()
     );
+    let facts = facts.lock().unwrap();
+    assert_eq!(
+        facts.observed_turns,
+        [(
+            facts.settled[0].clone(),
+            terminal.operation.request.clone(),
+            TurnDisposition::Finish
+        )]
+    );
     assert_eq!(output_count(&completion, "reply"), 1);
 }
 
@@ -386,6 +415,15 @@ async fn accepting_a_preserves_b_envelope_and_distinct_snapshot_then_b_runs() {
             .any(|item| item.0.to_string().contains("request B"))
     );
     assert_eq!(facts.lock().unwrap().settled.len(), 2);
+    let facts = facts.lock().unwrap();
+    assert_eq!(
+        facts
+            .observed_turns
+            .iter()
+            .map(|entry| &entry.0)
+            .collect::<Vec<_>>(),
+        facts.settled.iter().collect::<Vec<_>>()
+    );
     assert_eq!(output_count(&b, "reply-b"), 1);
 }
 
