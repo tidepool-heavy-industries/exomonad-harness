@@ -288,7 +288,7 @@ fn deepseek_request(
             super::UnsupportedSemantics::InputItem,
         ));
     }
-    request.tools.strict_tools()?;
+    request.tools.deepseek_tools()?;
     if request.tools.has_duplicate_names() {
         return Err(refuse(Unsupported::ToolDeclaration));
     }

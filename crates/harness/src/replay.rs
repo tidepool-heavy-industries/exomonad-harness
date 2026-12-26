@@ -1048,7 +1048,10 @@ impl Provider for ReplayProvider {
         self.tool_schemas.to_vec()
     }
 
-    fn tool_manifest(&self) -> crate::transport::ToolManifest {
+    fn tool_manifest(
+        &self,
+        _route: crate::transport::ResponsesRoute,
+    ) -> crate::transport::ToolManifest {
         self.tool_schemas.clone()
     }
 }

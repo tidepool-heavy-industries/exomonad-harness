@@ -309,3 +309,87 @@ fn type_array_pruning_preserves_provider_subset_and_typed_refusals() {
         ));
     }
 }
+
+#[test]
+fn authored_omission_preserves_nullable_required_fields_and_checks_undeclared_keys() {
+    let schema = FunctionToolSchema::new(json!({
+        "type":"object", "properties":{
+            "cmd":{"type":"string"},
+            "max_output_bytes":{"anyOf":[{"type":"integer"},{"type":"null"}]},
+            "environment":{"type":"array","items":{"type":"object","properties":{
+                "name":{"type":"string"}, "value":{"type":["string","null"]},
+                "hint":{"type":"boolean"}
+            },"required":["name","value"]}}
+        },"required":["cmd"]
+    }))
+    .unwrap();
+    let optional = schema.omission_parameters();
+    assert_eq!(optional["required"], json!(["cmd"]));
+    assert_eq!(
+        optional["properties"]["max_output_bytes"],
+        json!({"type":"integer"})
+    );
+    let entry = &optional["properties"]["environment"]["items"];
+    assert_eq!(entry["required"], json!(["name", "value"]));
+    assert_eq!(
+        entry["properties"]["value"]["anyOf"][1],
+        json!({"type":"null"})
+    );
+    validate_omission_parameters(&optional).unwrap();
+    assert!(validate_function_parameters(&optional).is_err());
+    validate_function_parameters(schema.parameters()).unwrap();
+
+    let sparse = json!({"cmd":"true","environment":[{"name":"PATH","value":null}]});
+    assert_eq!(
+        schema.decode_checked_arguments(sparse.clone()).unwrap(),
+        sparse
+    );
+    assert_eq!(
+        schema
+            .decode_checked_arguments(
+                json!({"cmd":"true","max_output_bytes":null,"environment":null})
+            )
+            .unwrap(),
+        json!({"cmd":"true","max_output_bytes":null})
+    );
+    for (arguments, key) in [
+        (json!({}), "cmd"),
+        (json!({"command":"true","max_output_tokens":1}), "command"),
+        (
+            json!({"cmd":"true","max_output_tokens":1}),
+            "max_output_tokens",
+        ),
+        (
+            json!({"cmd":"true","max_output_bytes":"many"}),
+            "max_output_bytes",
+        ),
+        (json!({"cmd":"true","environment":[{"name":"A"}]}), "value"),
+        (
+            json!({"cmd":"true","environment":[{"name":"A","value":"yes","other":"no"}]}),
+            "other",
+        ),
+    ] {
+        let error = schema.decode_checked_arguments(arguments).unwrap_err();
+        assert!(error.to_string().contains(key), "{error}");
+    }
+}
+
+#[test]
+fn omission_keeps_shape_checks_and_decodes_sparse_nested_alternatives() {
+    let schema = FunctionToolSchema::new(json!({
+        "type":"object","properties":{"choice":{"anyOf":[
+            {"type":"object","properties":{"x":{"type":"string"},"y":{"type":"string"}}},
+            {"type":"null"}
+        ]}}
+    }))
+    .unwrap();
+    assert_eq!(
+        schema
+            .decode_checked_arguments(json!({"choice":{"x":null}}))
+            .unwrap(),
+        json!({"choice":{}})
+    );
+    let mut illegal = schema.omission_parameters();
+    illegal["properties"]["choice"]["additionalProperties"] = json!(true);
+    assert!(validate_omission_parameters(&illegal).is_err());
+}

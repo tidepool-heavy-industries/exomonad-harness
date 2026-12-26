@@ -182,8 +182,8 @@ impl Compactor for PlainText {
             items.push(item.clone());
         }
         items.push(Item(json!({
-            "type":"message", "role":"developer",
-            "content":format!("{HANDOFF_MARKER} Earlier conversation summary:\n{summary}")
+            "type":"message", "role":"assistant",
+            "content":format!("{HANDOFF_MARKER} Assistant summary of earlier conversation:\n{summary}")
         })));
         let mut recent = Vec::new();
         let mut bytes = 0;
@@ -574,6 +574,14 @@ mod tests {
             .unwrap();
         assert!(window.items.contains(&function));
         assert!(window.items.contains(&custom));
+        assert_eq!(window.items[0].0["role"], "developer");
+        assert_eq!(window.items[1].0["role"], "assistant");
+        assert!(
+            window.items[1].0["content"]
+                .as_str()
+                .unwrap()
+                .contains("summary")
+        );
         assert_eq!(window.carried, vec![CallId("f".into()), CallId("c".into())]);
         assert_eq!(
             window.items.last(),

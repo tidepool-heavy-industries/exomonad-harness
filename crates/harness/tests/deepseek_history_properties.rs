@@ -1364,8 +1364,8 @@ impl Provider for CompactionSteps {
         assert_eq!(context.operation.as_ref(), Some(&snapshot.operation));
         let items = self.store.items(&snapshot.head).unwrap();
         let expected_summaries = usize::from(self.calls.lock().unwrap().len() == 1);
-        let expected_summary = json!({"type":"message", "role":"developer", "content":
-            "[plain-text-compaction-v1] Earlier conversation summary:\nFirst model-generated handoff"});
+        let expected_summary = json!({"type":"message", "role":"assistant", "content":
+            "[plain-text-compaction-v1] Assistant summary of earlier conversation:\nFirst model-generated handoff"});
         assert_eq!(
             items
                 .iter()
@@ -1500,20 +1500,22 @@ async fn http_repeated_plain_text_compaction_preserves_native_developer_and_syst
         assert_eq!(body["instructions"], "Explicit configuration instructions");
         assert_eq!(input.iter().filter(|item| **item == system).count(), 1);
         assert_eq!(input.iter().filter(|item| **item == developer).count(), 1);
-        let expected = json!({"type":"message", "role":"developer", "content":
-            format!("[plain-text-compaction-v1] Earlier conversation summary:\n{summary_text}")});
+        let expected = json!({"type":"message", "role":"assistant", "content":
+            format!("[plain-text-compaction-v1] Assistant summary of earlier conversation:\n{summary_text}")});
         assert_eq!(
             input.iter().filter(|item| **item == expected).count(),
             1,
-            "generated developer context must reach actual HTTP without rejection or system promotion"
+            "assistant handoff must reach the next request with its original author"
         );
         let summary_messages = input
             .iter()
             .filter(|item| {
-                item["role"] == "developer"
-                    && item["content"]
-                        .as_str()
-                        .is_some_and(|text| text.starts_with("[plain-text-compaction-v1]"))
+                matches!(
+                    item["role"].as_str(),
+                    Some("developer" | "assistant" | "system")
+                ) && item["content"]
+                    .as_str()
+                    .is_some_and(|text| text.starts_with("[plain-text-compaction-v1]"))
             })
             .count();
         assert_eq!(

@@ -33,7 +33,13 @@ use serde_json::Value;
 use std::{ops::Deref, sync::Arc};
 use thiserror::Error;
 
-/// Immutable advertised tools and their cached strict-schema admission result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FunctionSchemas {
+    Strict,
+    Omission,
+}
+
+/// Immutable advertised tools and their cached schema admission result.
 /// Cloning retains the same schema bytes; HTTP serialization requires admission.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ToolManifest(Arc<ManifestData>);
@@ -44,7 +50,7 @@ struct ManifestData {
     json: String,
     hash: crate::item::ItemHash,
     duplicate_names: bool,
-    strict_validation: Result<(), String>,
+    validation: Result<FunctionSchemas, String>,
 }
 
 impl Default for ToolManifest {
@@ -55,12 +61,23 @@ impl Default for ToolManifest {
 
 impl ToolManifest {
     pub(crate) fn strict_tools(&self) -> Result<StrictToolManifest<'_>, TransportError> {
-        self.0
-            .strict_validation
-            .as_ref()
-            .map_err(|error| TransportError::Stream(error.clone()))?;
-        Ok(StrictToolManifest(self))
+        match self.admitted_schemas()? {
+            FunctionSchemas::Strict => Ok(StrictToolManifest(self)),
+            FunctionSchemas::Omission => Err(TransportError::Stream(
+                "all function tools must be strict".into(),
+            )),
+        }
     }
+
+    fn admitted_schemas(&self) -> Result<FunctionSchemas, TransportError> {
+        self.0.validation.clone().map_err(TransportError::Stream)
+    }
+
+    // DeepSeek also accepts old, already-normalized strict manifests on replay.
+    pub(crate) fn deepseek_tools(&self) -> Result<(), TransportError> {
+        self.admitted_schemas().map(|_| ())
+    }
+
     pub(crate) fn encoded(&self) -> (&crate::item::ItemHash, &str) {
         (&self.0.hash, &self.0.json)
     }
@@ -82,16 +99,27 @@ impl Serialize for StrictToolManifest<'_> {
 
 impl From<Vec<Value>> for ToolManifest {
     fn from(tools: Vec<Value>) -> Self {
-        let strict_validation = tools.iter().try_for_each(|tool| {
-            if tool["type"] == "function" {
-                if tool["strict"] != true {
-                    return Err("all function tools must be strict".to_owned());
+        let validation = tools
+            .iter()
+            .try_fold(FunctionSchemas::Strict, |mode, tool| {
+                if tool["type"] != "function" {
+                    return Ok(mode);
                 }
-                crate::finalize::validate_function_parameters(&tool["parameters"])
-                    .map_err(|error| format!("invalid function parameters: {error}"))?;
-            }
-            Ok(())
-        });
+                let invalid = |error: String| format!("invalid function parameters: {error}");
+                match tool.get("strict") {
+                    Some(Value::Bool(true)) => {
+                        crate::finalize::validate_function_parameters(&tool["parameters"])
+                            .map_err(|error| invalid(error.to_string()))?;
+                        Ok(mode)
+                    }
+                    None => {
+                        harness_schema::validate_omission_parameters(&tool["parameters"])
+                            .map_err(|error| invalid(error.to_string()))?;
+                        Ok(FunctionSchemas::Omission)
+                    }
+                    _ => Err("expected strict:true or an omitted strict flag".to_owned()),
+                }
+            });
         let json = serde_json::to_string(&tools).expect("tool Values serialize");
         let hash = crate::item::ItemHash(blake3::hash(json.as_bytes()).to_hex().to_string());
         let mut names = std::collections::HashSet::new();
@@ -105,7 +133,7 @@ impl From<Vec<Value>> for ToolManifest {
             json,
             hash,
             duplicate_names,
-            strict_validation,
+            validation,
         }))
     }
 }

@@ -1,4 +1,4 @@
-//! Strict function-tool schema admission, host argument projection and value validation.
+//! Function-tool schema admission, host argument projection and value validation.
 
 use serde_json::{Map, Value, json};
 use thiserror::Error;
@@ -15,11 +15,12 @@ pub enum SchemaError {
     ValueSchemaMismatch(String),
 }
 
-/// A strict provider schema and the decoder for its host argument contract.
+/// The strict declaration and the input contract share an authored schema.
 /// Only nulls introduced to encode omitted fields are removed on dispatch.
 #[derive(Clone, Debug)]
 pub struct FunctionToolSchema {
     parameters: Value,
+    input: Value,
     projection: ArgumentProjection,
 }
 
@@ -30,8 +31,10 @@ impl FunctionToolSchema {
         }
         let parameters = normalize_schema(schema.clone(), "$")?;
         let projection = ArgumentProjection::new(&schema)?;
+        let input = normalize_schema_mode(schema, "$", SchemaMode::HostInput)?;
         Ok(Self {
             parameters,
+            input,
             projection,
         })
     }
@@ -40,9 +43,52 @@ impl FunctionToolSchema {
         &self.parameters
     }
 
+    /// Prefer an omitted optional key to a placeholder null. Required nullable
+    /// keys still need the null alternative. The decoder accepts either spelling
+    /// of omission and preserves explicitly authored nulls.
+    pub fn omission_parameters(&self) -> Value {
+        let mut parameters = self.input.clone();
+        prefer_omission(&mut parameters);
+        parameters
+    }
+
+    /// Local dispatch cannot assume the provider checked the function call.
+    pub fn decode_checked_arguments(&self, arguments: Value) -> Result<Value, SchemaError> {
+        validate_value(&arguments, &self.input, "$")?;
+        self.decode_arguments(arguments)
+    }
+
     pub fn decode_arguments(&self, mut arguments: Value) -> Result<Value, SchemaError> {
         self.projection.decode(&mut arguments, "$")?;
         Ok(arguments)
+    }
+}
+
+fn prefer_omission(schema: &mut Value) {
+    if let Some(variants) = schema.get_mut("anyOf").and_then(Value::as_array_mut) {
+        variants.iter_mut().for_each(prefer_omission);
+    } else if let Some(element) = schema.get_mut("items") {
+        prefer_omission(element);
+    } else if schema["type"] == "object" {
+        let schema = schema.as_object_mut().expect("normalized object");
+        let required = schema["required"].clone();
+        let properties = schema["properties"]
+            .as_object_mut()
+            .expect("normalized properties");
+        for (key, property) in properties {
+            prefer_omission(property);
+            if required.as_array().unwrap().iter().any(|name| name == key) {
+                continue;
+            }
+            if let Some(variants) = property.get_mut("anyOf").and_then(Value::as_array_mut) {
+                if variants.iter().any(|branch| branch["type"] != "null") {
+                    variants.retain(|branch| branch["type"] != "null");
+                    if variants.len() == 1 {
+                        *property = variants.pop().unwrap();
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -64,7 +110,10 @@ impl ArgumentProjection {
                 variants
                     .iter()
                     .map(|variant| {
-                        Ok((normalize_schema(variant.clone(), "$")?, Self::new(variant)?))
+                        Ok((
+                            normalize_schema_mode(variant.clone(), "$", SchemaMode::HostInput)?,
+                            Self::new(variant)?,
+                        ))
                     })
                     .collect::<Result<_, SchemaError>>()?,
             ));
@@ -73,7 +122,7 @@ impl ArgumentProjection {
             let mut variants = Vec::new();
             for variant in type_union_variants(schema.as_object().unwrap(), types, "$")? {
                 variants.push((
-                    normalize_schema(variant.clone(), "$")?,
+                    normalize_schema_mode(variant.clone(), "$", SchemaMode::HostInput)?,
                     Self::new(&variant)?,
                 ));
             }
@@ -152,7 +201,9 @@ impl ArgumentProjection {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SchemaMode {
     HostProjection,
+    HostInput,
     StrictWire,
+    OmissionWire,
 }
 
 // Document metadata does not constrain the admitted value set.
@@ -266,10 +317,19 @@ pub fn normalize_schema(schema: Value, path: &str) -> Result<Value, SchemaError>
 /// Admit provider parameters without changing their advertised bytes. Both
 /// normalization and admission share the same supported-schema traversal.
 pub fn validate_function_parameters(schema: &Value) -> Result<(), SchemaError> {
+    validate_parameters(schema, SchemaMode::StrictWire)
+}
+
+/// Admit a closed function schema allowing optional keys at each depth.
+pub fn validate_omission_parameters(schema: &Value) -> Result<(), SchemaError> {
+    validate_parameters(schema, SchemaMode::OmissionWire)
+}
+
+fn validate_parameters(schema: &Value, mode: SchemaMode) -> Result<(), SchemaError> {
     if schema["type"] != "object" {
         return Err(unsupported("$", "function parameters must be an object"));
     }
-    normalize_schema_mode(schema.clone(), "$", SchemaMode::StrictWire).map(|_| ())
+    normalize_schema_mode(schema.clone(), "$", mode).map(|_| ())
 }
 
 fn normalize_schema_mode(
@@ -280,7 +340,7 @@ fn normalize_schema_mode(
     let object = schema
         .as_object()
         .ok_or_else(|| unsupported(path, "schema must be an object"))?;
-    if mode == SchemaMode::StrictWire {
+    if matches!(mode, SchemaMode::StrictWire | SchemaMode::OmissionWire) {
         for key in ["$defs", "definitions"] {
             if object.contains_key(key) {
                 return Err(unsupported(path, format!("{key} requires host projection")));
@@ -312,7 +372,7 @@ fn normalize_schema_mode(
         }
     }
     if let Some(variants) = object.get("oneOf") {
-        if mode == SchemaMode::StrictWire {
+        if matches!(mode, SchemaMode::StrictWire | SchemaMode::OmissionWire) {
             return Err(unsupported(
                 path,
                 "strict tools require anyOf rather than oneOf",
@@ -461,17 +521,18 @@ fn normalize_schema_mode(
                     "required must name distinct declared properties",
                 ));
             }
-            if mode == SchemaMode::StrictWire {
+            if matches!(mode, SchemaMode::StrictWire | SchemaMode::OmissionWire) {
                 if object.get("additionalProperties") != Some(&Value::Bool(false)) {
                     return Err(unsupported(
                         path,
                         "strict objects require additionalProperties:false",
                     ));
                 }
-                if object
-                    .get("required")
-                    .and_then(Value::as_array)
-                    .is_none_or(|required| required.len() != properties.len())
+                if mode == SchemaMode::StrictWire
+                    && object
+                        .get("required")
+                        .and_then(Value::as_array)
+                        .is_none_or(|required| required.len() != properties.len())
                 {
                     return Err(unsupported(
                         path,
@@ -484,12 +545,13 @@ fn normalize_schema_mode(
                 let property_path = format!("{path}.properties.{name}");
                 let mut normalized_property =
                     normalize_schema_mode(property.clone(), &property_path, mode)?;
-                if !object
-                    .get("required")
-                    .and_then(Value::as_array)
-                    .is_some_and(|required| {
-                        required.iter().any(|field| field.as_str() == Some(name))
-                    })
+                if mode != SchemaMode::OmissionWire
+                    && !object
+                        .get("required")
+                        .and_then(Value::as_array)
+                        .is_some_and(|required| {
+                            required.iter().any(|field| field.as_str() == Some(name))
+                        })
                     && validate_value(&Value::Null, &normalized_property, &property_path).is_err()
                 {
                     normalized_property = json!({"anyOf":[normalized_property,{"type":"null"}]});
@@ -498,7 +560,11 @@ fn normalize_schema_mode(
             }
             normalized.insert(
                 "required".into(),
-                Value::Array(properties.keys().cloned().map(Value::String).collect()),
+                if matches!(mode, SchemaMode::HostInput | SchemaMode::OmissionWire) {
+                    object.get("required").cloned().unwrap_or_else(|| json!([]))
+                } else {
+                    Value::Array(properties.keys().cloned().map(Value::String).collect())
+                },
             );
             normalized.insert("properties".into(), Value::Object(normalized_properties));
             normalized.insert("additionalProperties".into(), Value::Bool(false));
@@ -637,14 +703,23 @@ pub fn validate_value(value: &Value, schema: &Value, path: &str) -> Result<(), S
         };
     }
     if let Some(variants) = schema["anyOf"].as_array() {
-        return if variants
-            .iter()
-            .any(|variant| validate_value(value, variant, path).is_ok())
-        {
-            Ok(())
-        } else {
-            Err(SchemaError::ValueSchemaMismatch(path.into()))
-        };
+        // The common optional-field union has a single non-null variant.
+        // Preserve its precise nested diagnostic when matching a non-null value.
+        let mut failure = None;
+        for variant in variants {
+            match validate_value(value, variant, path) {
+                Ok(()) => return Ok(()),
+                Err(error) if variant["type"] != "null" => {
+                    failure = Some(if failure.is_none() {
+                        error
+                    } else {
+                        SchemaError::ValueSchemaMismatch(path.into())
+                    });
+                }
+                Err(_) => {}
+            }
+        }
+        return Err(failure.unwrap_or_else(|| SchemaError::ValueSchemaMismatch(path.into())));
     }
     let matches_type = match schema["type"].as_str() {
         Some("object") => value.is_object(),
@@ -692,14 +767,28 @@ pub fn validate_value(value: &Value, schema: &Value, path: &str) -> Result<(), S
         let properties = schema["properties"]
             .as_object()
             .ok_or_else(|| SchemaError::ValueSchemaMismatch(path.into()))?;
-        if object.len() != properties.len() {
-            return Err(SchemaError::ValueSchemaMismatch(path.into()));
+        if let Some(key) = object.keys().find(|key| !properties.contains_key(*key)) {
+            let allowed = properties
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(SchemaError::ValueSchemaMismatch(format!(
+                "{path}.{key} (unknown field, expected one of {allowed})"
+            )));
         }
-        for (key, property_schema) in properties {
-            let child = object
-                .get(key)
-                .ok_or_else(|| SchemaError::ValueSchemaMismatch(format!("{path}.{key}")))?;
-            validate_value(child, property_schema, &format!("{path}.{key}"))?;
+        for name in schema["required"].as_array().into_iter().flatten() {
+            let key = name
+                .as_str()
+                .ok_or_else(|| SchemaError::ValueSchemaMismatch(path.into()))?;
+            if !object.contains_key(key) {
+                return Err(SchemaError::ValueSchemaMismatch(format!(
+                    "{path}.{key} (required)"
+                )));
+            }
+        }
+        for (key, child) in object {
+            validate_value(child, &properties[key], &format!("{path}.{key}"))?;
         }
     } else if let Some(array) = value.as_array() {
         let min = schema["minItems"].as_u64().unwrap_or(0) as usize;

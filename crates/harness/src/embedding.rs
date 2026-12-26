@@ -324,6 +324,7 @@ pub struct ToolSurface {
 /// Validated declarations shared by requests from one immutable installation.
 pub struct EmbeddedToolManifest {
     tools: crate::transport::ToolManifest,
+    omission: Option<crate::transport::ToolManifest>,
     kinds: HashMap<String, ToolKind>,
     scheduling: HashMap<String, ToolScheduling>,
     text_fields: HashMap<String, String>,
@@ -381,10 +382,41 @@ impl EmbeddedToolManifest {
             .map_err(|error| EmbeddedError::Surface(error.to_string()))?;
         Ok(Self {
             tools,
+            omission: None,
             kinds,
             scheduling,
             text_fields: HashMap::new(),
         })
+    }
+
+    /// A function-results installation owns both encodings. Only the host
+    /// schema can distinguish optional from required-but-nullable properties.
+    pub fn with_function_schemas(
+        mut self,
+        schemas: &HashMap<String, harness_schema::FunctionToolSchema>,
+    ) -> Result<Self, EmbeddedError> {
+        let mut tools = self.tools.to_vec();
+        for tool in &mut tools {
+            let name = tool["name"].as_str().expect("admitted tool");
+            let schema = schemas
+                .get(name)
+                .filter(|schema| {
+                    tool["type"] == "function" && &tool["parameters"] == schema.parameters()
+                })
+                .ok_or_else(|| {
+                    EmbeddedError::Surface(format!("wrong function schema for {name}"))
+                })?;
+            let fields = tool.as_object_mut().expect("admitted tool");
+            fields.remove("strict");
+            fields.remove("async");
+            fields.insert("parameters".into(), schema.omission_parameters());
+        }
+        let omission: crate::transport::ToolManifest = tools.into();
+        omission
+            .deepseek_tools()
+            .map_err(|error| EmbeddedError::Surface(error.to_string()))?;
+        self.omission = Some(omission);
+        Ok(self)
     }
 
     /// Text-field vocabulary is supplied by the admitted host declaration.
@@ -469,6 +501,19 @@ impl ToolSurface {
     pub fn version(&self) -> &str {
         &self.version
     }
+    /// The selected declaration bytes determine the retained request identity.
+    pub fn tools_for_route(
+        &self,
+        route: crate::transport::ResponsesRoute,
+    ) -> &crate::transport::ToolManifest {
+        if route == crate::transport::ResponsesRoute::DeepSeek
+            && let Some(omission) = &self.manifest.omission
+        {
+            return omission;
+        }
+        self.manifest.tools()
+    }
+
     pub fn tools(&self) -> &[Value] {
         self.manifest.tools()
     }
@@ -1076,8 +1121,11 @@ impl Provider for PinnedProvider {
             .copied()
             .unwrap_or_default()
     }
-    fn tool_manifest(&self) -> crate::transport::ToolManifest {
-        self.surface.manifest.tools.clone()
+    fn tool_manifest(
+        &self,
+        route: crate::transport::ResponsesRoute,
+    ) -> crate::transport::ToolManifest {
+        self.surface.tools_for_route(route).clone()
     }
     fn tool_surface_version(&self) -> Option<&str> {
         Some(self.surface.version())

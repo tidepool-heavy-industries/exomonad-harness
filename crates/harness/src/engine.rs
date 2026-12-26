@@ -1635,7 +1635,10 @@ impl<A: Auth, P: Provider + 'static, C: ResponsesTransport> Engine<A, P, C> {
         let mut previous_usage = Usage::default();
         let mut last_text_compaction_attempt_bytes = None;
         let mut request_tools: Option<(
-            crate::transport::ToolManifest,
+            (
+                crate::transport::ResponsesRoute,
+                crate::transport::ToolManifest,
+            ),
             crate::transport::ToolManifest,
         )> = None;
         loop {
@@ -1744,16 +1747,19 @@ impl<A: Auth, P: Provider + 'static, C: ResponsesTransport> Engine<A, P, C> {
             };
             let request_provider: Arc<dyn Provider> =
                 snapshot.unwrap_or_else(|| self.provider.clone());
-            let provider_tools = request_provider.tool_manifest();
+            let route = history.contract.response_contract().0;
+            let provider_tools = request_provider.tool_manifest(route);
             if request_tools
                 .as_ref()
-                .is_none_or(|(previous, _)| previous != &provider_tools)
+                .is_none_or(|((selected, previous), _)| {
+                    *selected != route || previous != &provider_tools
+                })
             {
-                let tools = match self.compose_tools(finalize_schema, &provider_tools) {
+                let tools = match self.compose_tools(finalize_schema, &provider_tools, route) {
                     Ok(tools) => tools,
                     Err(error) => return Err(error),
                 };
-                request_tools = Some((provider_tools, tools));
+                request_tools = Some(((route, provider_tools), tools));
             }
             let request_scheduling = request_tools
                 .as_ref()
@@ -2921,6 +2927,7 @@ impl<A: Auth, P: Provider + 'static, C: ResponsesTransport> Engine<A, P, C> {
         &self,
         finalize_schema: Option<&serde_json::Value>,
         manifest: &crate::transport::ToolManifest,
+        route: crate::transport::ResponsesRoute,
     ) -> Result<crate::transport::ToolManifest, EngineError> {
         if self
             .config
@@ -2959,7 +2966,7 @@ impl<A: Auth, P: Provider + 'static, C: ResponsesTransport> Engine<A, P, C> {
             }
         }
         if self.embedded_identity().is_some() {
-            tools.push(yield_tool_schema());
+            tools.push(yield_tool_schema(route));
         }
         Ok(tools.into())
     }
@@ -3041,7 +3048,8 @@ impl<A: Auth, P: Provider + 'static, C: ResponsesTransport> Engine<A, P, C> {
             if self.embedded_identity().is_none() || tool_kind != ToolKind::Function {
                 return Err(EngineError::InvalidFunctionCall);
             }
-            self.compose_tools(None, &provider.tool_manifest())?;
+            let route = self.client.response_contract()?.0;
+            self.compose_tools(None, &provider.tool_manifest(route), route)?;
             match yield_deadline(&input) {
                 Ok(deadline) => Some(WaitKind::Yield { deadline }),
                 Err(EngineError::InvalidYieldArguments) => {
@@ -4787,7 +4795,11 @@ impl<A: Auth, P: Provider + 'static, C: ResponsesTransport> Engine<A, P, C> {
                         .request_instructions(request_provider.as_ref())
                         .to_owned(),
                     tools: self
-                        .compose_tools(None, &request_provider.tool_manifest())
+                        .compose_tools(
+                            None,
+                            &request_provider.tool_manifest(window.contract.response_contract().0),
+                            window.contract.response_contract().0,
+                        )
                         .map_err(|error| CompactError::Failed(error.to_string()))?,
                     tools_allowed: None,
                     model: model.to_owned(),
@@ -5276,10 +5288,19 @@ mod response_finality_tests {
 
 /// `until` is elapsed seconds, never a wall-clock timestamp. Strict schema
 /// requires the nullable field on the wire; direct calls may omit it.
-fn yield_tool_schema() -> serde_json::Value {
-    json!({"type":"function","name":"yield","strict":true,
+fn yield_tool_schema(route: crate::transport::ResponsesRoute) -> serde_json::Value {
+    let mut tool = json!({"type":"function","name":"yield","strict":true,
         "description":"Park until an owned tool result, user or worker input, cancellation, or optional maximum duration. until is seconds; null waits for the first event. Timeout leaves pending jobs running.",
-        "parameters":{"type":"object","properties":{"until":{"anyOf":[{"type":"number","minimum":0},{"type":"null"}]}},"required":["until"],"additionalProperties":false}})
+        "parameters":{"type":"object","properties":{"until":{"anyOf":[{"type":"number","minimum":0},{"type":"null"}]}},"required":["until"],"additionalProperties":false}});
+    if route == crate::transport::ResponsesRoute::DeepSeek {
+        tool.as_object_mut().unwrap().remove("strict");
+        tool["description"] = json!(
+            "Park until a tool result, user or worker input, cancellation, or timeout in seconds. Omit until to wait for the first event. A timeout leaves jobs running."
+        );
+        tool["parameters"]["properties"]["until"] = json!({"type":"number","minimum":0});
+        tool["parameters"]["required"] = json!([]);
+    }
+    tool
 }
 
 fn yield_deadline(input: &ToolInput) -> Result<Option<tokio::time::Instant>, EngineError> {

@@ -66,7 +66,7 @@ impl HostActor for LocalHost {
         panic!("no host control in terminal matrix")
     }
 }
-fn assert_native_request(gemini: bool, headers: &str, request: &Value) {
+fn assert_native_request(gemini: bool, compaction: bool, headers: &str, request: &Value) {
     assert!(headers.contains("accept: text/event-stream"));
     assert!(headers.contains("content-type: application/json"));
     assert_eq!(request["stream"], true);
@@ -150,8 +150,9 @@ fn assert_native_request(gemini: bool, headers: &str, request: &Value) {
             .keys()
             .all(|field| allowed.contains(&field.as_str()))
     );
+    assert_eq!(request.get("tools").is_some(), !compaction);
     if let Some(tools) = request.get("tools") {
-        assert!(!tools.as_array().unwrap().is_empty());
+        assert_eq!(tools.as_array().unwrap().len(), 1);
         assert_eq!(
             if gemini {
                 &request["generation_config"]["tool_choice"]
@@ -162,14 +163,18 @@ fn assert_native_request(gemini: bool, headers: &str, request: &Value) {
         );
         for tool in tools.as_array().unwrap() {
             assert_eq!(tool["type"], "function");
-            assert!(tool["name"].is_string());
+            assert_eq!(tool["name"], "yield");
             assert!(tool["parameters"].is_object());
             assert!(tool.get("namespace").is_none());
             assert!(tool.get("async").is_none());
-            if gemini {
-                assert!(tool.get("strict").is_none());
-            } else {
-                assert_eq!(tool["strict"], true);
+            assert!(tool.get("strict").is_none());
+            if !gemini {
+                assert_eq!(tool["parameters"]["required"], json!([]));
+                assert_eq!(
+                    tool["parameters"]["properties"]["until"],
+                    json!({"type":"number","minimum":0})
+                );
+                assert_eq!(tool["parameters"]["additionalProperties"], false);
             }
         }
     } else if gemini {
@@ -187,7 +192,7 @@ struct NativeHttp {
     authenticated_request: Arc<AtomicBool>,
 }
 impl NativeHttp {
-    async fn new(gemini: bool, end: End) -> Self {
+    async fn new(gemini: bool, compaction: bool, end: End) -> Self {
         let directory = std::env::temp_dir().join(format!(
             "native-terminal-disposition-{}",
             uuid::Uuid::new_v4()
@@ -298,7 +303,7 @@ impl NativeHttp {
                     }
                     let json: Value =
                         serde_json::from_slice(&request[end + 4..end + 4 + length]).unwrap();
-                    assert_native_request(gemini, &headers, &json);
+                    assert_native_request(gemini, compaction, &headers, &json);
                     request_receipt.store(true, Ordering::SeqCst);
                     break;
                 }
@@ -624,7 +629,7 @@ async fn native_http_ordinary_and_compaction_stops_preserve_disposition_after_re
                 End::Malformed,
                 End::InvalidComplete,
             ] {
-                let mut http = NativeHttp::new(gemini, end).await;
+                let mut http = NativeHttp::new(gemini, compaction, end).await;
                 tokio::time::timeout(Duration::from_secs(10), async {
                     if gemini {
                         check(

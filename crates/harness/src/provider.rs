@@ -735,7 +735,10 @@ pub trait Provider: Send + Sync {
     }
 
     /// Immutable advertised input for one request; pinned providers share it.
-    fn tool_manifest(&self) -> crate::transport::ToolManifest {
+    fn tool_manifest(
+        &self,
+        _route: crate::transport::ResponsesRoute,
+    ) -> crate::transport::ToolManifest {
         self.all_tools().into()
     }
 

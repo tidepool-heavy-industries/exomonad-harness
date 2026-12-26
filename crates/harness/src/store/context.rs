@@ -2112,11 +2112,11 @@ impl Store {
             Some(head) => {
                 let retained = history(tx, head, true)?;
                 retained.iter().map(|occurrence| {
-                    let model_item = occurrence.output_operation.as_ref().filter(|_| !occurrence.has_tool_text_edit()).map(|operation| {
-                        super::result_inspection::model_output_projection(tx, operation, &occurrence.item)
+                    let reflected = occurrence.output_operation.as_ref().filter(|_| !occurrence.has_tool_text_edit()).map(|operation| {
+                        super::result_inspection::reflected_output(tx, operation, &occurrence.item)
                     }).transpose()?.flatten();
-                    let item = match model_item {
-                        Some(candidate) => candidate.item,
+                    let item = match reflected {
+                        Some(item) => item,
                         None => project_context_note(occurrence)?,
                     };
                     let hash = if item != occurrence.item {

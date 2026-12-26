@@ -18,7 +18,10 @@ struct Offline;
 impl Auth for Offline {
     fn admission(
         &self,
-    ) -> std::result::Result<crate::transport::NativeTransportAdmission, crate::transport::TransportError> {
+    ) -> std::result::Result<
+        crate::transport::NativeTransportAdmission,
+        crate::transport::TransportError,
+    > {
         crate::transport::NativeTransportAdmission::chatgpt_plan(std::path::PathBuf::from(
             "/offline/synthetic-credential",
         ))
@@ -43,6 +46,7 @@ struct Host {
     mode: Mode,
     native: bool,
     retained_projection: bool,
+    text_projection: bool,
     retained: AtomicUsize,
     last_operation: Mutex<Option<OperationId>>,
     handle: Mutex<Option<(OperationId, ContextTransaction)>>,
@@ -218,12 +222,18 @@ impl Provider for Host {
                 recorded.output_format,
                 crate::provider::OutputFormat::NativeReceiptV1
             );
-            self.store
-                .publish_model_output_projection(
-                    operation,
-                    json!({"authored":"compact native presentation"}),
-                )
-                .unwrap();
+            if self.text_projection {
+                self.store
+                    .publish_model_output_text(operation, presented_receipt(), "/items/0/output")
+                    .unwrap();
+            } else {
+                self.store
+                    .publish_model_output_projection(
+                        operation,
+                        json!({"authored":"compact native presentation"}),
+                    )
+                    .unwrap();
+            }
             self.retained.fetch_add(1, Ordering::SeqCst);
         }
         Ok(())
@@ -302,6 +312,7 @@ async fn exercise_formatted_with_profile(mode: Mode, native: bool, bounded: bool
         mode,
         native,
         retained_projection: false,
+        text_projection: false,
         retained: AtomicUsize::new(0),
         last_operation: Mutex::new(None),
         handle: Mutex::new(None),
@@ -747,26 +758,44 @@ impl ResponsesTransport for EmbeddedScript {
 
 #[tokio::test]
 async fn embedded_round_projects_native_receipt_in_prepared_input_and_wire_body() {
-    exercise_embedded_projection(Mode::Committed, false).await;
+    exercise_embedded_projection(Mode::Committed, false, false).await;
 }
 
 #[tokio::test]
 async fn embedded_round_refuses_unissued_projection_before_next_provider_request() {
-    exercise_embedded_projection(Mode::ForgedProjection, false).await;
+    exercise_embedded_projection(Mode::ForgedProjection, false, false).await;
 }
 
 #[tokio::test]
 async fn embedded_round_batches_retained_outputs_before_wire_submission() {
-    exercise_embedded_projection(Mode::Committed, true).await;
+    exercise_embedded_projection(Mode::Committed, true, false).await;
 }
 
-async fn exercise_embedded_projection(mode: Mode, retained_projection: bool) {
+const VERBATIM: &str = "1 x = \"λ\"\n2 y = { \"items\": [] }\n";
+
+fn presented_receipt() -> serde_json::Value {
+    json!({"items":[{"output":VERBATIM}],"resultRef":{"resultCall":"issued"}})
+}
+
+#[tokio::test]
+async fn presented_tool_text_is_verbatim_on_wire_and_structured_in_reflection() {
+    exercise_embedded_projection(Mode::Committed, true, true).await;
+    exercise_embedded_projection(Mode::Committed, false, true).await;
+    exercise_embedded_projection(Mode::ForgedProjection, false, true).await;
+}
+
+async fn exercise_embedded_projection(
+    mode: Mode,
+    retained_projection: bool,
+    text_projection: bool,
+) {
     let store = Arc::new(Store::memory().unwrap());
     let dispatcher = Arc::new(Host {
         store: store.clone(),
         mode,
         native: true,
         retained_projection,
+        text_projection,
         retained: AtomicUsize::new(0),
         last_operation: Mutex::new(None),
         handle: Mutex::new(None),
@@ -887,6 +916,23 @@ async fn exercise_embedded_projection(mode: Mode, retained_projection: bool) {
         assert_eq!(wire_output, &projection.0);
         assert_ne!(wire_output["output"], canonical.item.0["output"]);
         assert!(wire_output.get("output_format").is_none());
+        if text_projection {
+            assert_eq!(wire_output["output"], VERBATIM);
+            let history = store.embedded_conversation_history(&host.identity).unwrap();
+            let (_, _, reflected) = history
+                .history
+                .iter()
+                .find(|(_, _, item)| {
+                    item.0["type"] == "function_call_output"
+                        && item.0["call_id"] == operation.call.0
+                })
+                .unwrap();
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(reflected.0["output"].as_str().unwrap())
+                    .unwrap(),
+                presented_receipt()
+            );
+        }
     }
     assert_eq!(
         store.replay_tool_output_operation(&operation).unwrap(),

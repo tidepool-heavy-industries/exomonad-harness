@@ -112,6 +112,47 @@ fn deepseek_preparation_retains_contract_and_native_developer_role() {
 }
 
 #[test]
+fn deepseek_optional_schema_retains_issued_bytes_and_refuses_strict_route() {
+    let store = Store::memory().unwrap();
+    let head = RequestId("deepseek-optional".into());
+    store.create_request(&head, None, "/root").unwrap();
+    let mut dto = request();
+    let mut tool = json!({
+        "type":"function", "name":"read",
+        "parameters":{"type":"object","properties":{
+            "path":{"type":"string"}, "count":{"type":"integer"}
+        }, "required":["path"], "additionalProperties":false}
+    });
+    dto.tools = vec![tool.clone()].into();
+    assert!(dto.tools.strict_tools().is_err());
+    let prepared = prepare(&store, &head, dto, admission("/offline/key"));
+    let body: Value = serde_json::from_slice(prepared.wire_body()).unwrap();
+    assert_eq!(body["tools"], json!([tool]));
+    let (issued_hash, retained): (String, String) = store
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT i.hash, i.json FROM provider_requests p
+             JOIN items i ON i.hash = json_extract(p.issued_json,'$.tools')
+             WHERE p.request_id = ?1",
+            [&head.0],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    let advertised = body["tools"].to_string();
+    assert_eq!(retained, advertised);
+    assert_eq!(
+        issued_hash,
+        blake3::hash(advertised.as_bytes()).to_hex().to_string()
+    );
+    assert_eq!(prepared.request().tools.encoded().1, retained);
+    tool["parameters"]["additionalProperties"] = json!(true);
+    let mut invalid = request();
+    invalid.tools = vec![tool].into();
+    assert!(deepseek_request(&invalid, InferenceLimits::deepseek_default()).is_err());
+}
+
+#[test]
 fn deepseek_preserves_native_message_roles_and_developer_images() {
     let limits = InferenceLimits::deepseek_default();
     let messages = ["system", "developer", "user", "assistant"]

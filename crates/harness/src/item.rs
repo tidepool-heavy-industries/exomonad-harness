@@ -190,19 +190,19 @@ impl Item {
                 value
             }
         };
-        match kind {
-            ToolKind::Function => Self(json!({
-                "type": "function_call_output", "call_id": call_id.0,
-                "output": serde_json::to_string(&value).expect("JSON value serialization cannot fail")
-            })),
-            ToolKind::Custom => Self(json!({
-                "type": "custom_tool_call_output", "call_id": call_id.0,
-                "output": match output {
-                    JobOutput::Completed(Ok(Value::String(text))) => text.clone(),
-                    _ => serde_json::to_string(&value).expect("JSON value serialization cannot fail"),
-                }
-            })),
-        }
+        let text = match (kind, output) {
+            (ToolKind::Custom, JobOutput::Completed(Ok(Value::String(text)))) => text.clone(),
+            _ => serde_json::to_string(&value).expect("JSON value serialization cannot fail"),
+        };
+        Self::tool_output_text(call_id, kind, &text)
+    }
+
+    pub(crate) fn tool_output_text(call_id: &CallId, kind: ToolKind, text: &str) -> Self {
+        let tag = match kind {
+            ToolKind::Function => "function_call_output",
+            ToolKind::Custom => "custom_tool_call_output",
+        };
+        Self(json!({"type": tag, "call_id": call_id.0, "output": text}))
     }
 }
 

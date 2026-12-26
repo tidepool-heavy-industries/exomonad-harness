@@ -74,22 +74,38 @@ impl Store {
         operation: &OperationId,
         replacement: serde_json::Value,
     ) -> Result<ModelVisibleItemCandidate> {
+        self.publish_projection(operation, replacement, None)
+    }
+
+    /// Select verbatim provider text by JSON Pointer in the host's projected
+    /// receipt. Reflection keeps that receipt and inspection keeps settlement.
+    pub fn publish_model_output_text(
+        &self,
+        operation: &OperationId,
+        replacement: serde_json::Value,
+        pointer: &str,
+    ) -> Result<ModelVisibleItemCandidate> {
+        self.publish_projection(operation, replacement, Some(pointer))
+    }
+
+    fn publish_projection(
+        &self,
+        operation: &OperationId,
+        replacement: serde_json::Value,
+        pointer: Option<&str>,
+    ) -> Result<ModelVisibleItemCandidate> {
         let original = self
             .replay_output_operation(operation)?
             .ok_or(StoreError::OperationOriginMismatch)?;
-        let kind = output_kind(&original)?;
-        let candidate = Item::tool_output(
-            &operation.call,
-            kind,
-            &crate::turn::JobOutput::Completed(Ok(replacement.clone())),
-        );
+        let (candidate, selection) =
+            project_output(operation, &original, replacement.clone(), pointer)?;
         let result = serde_json::to_string(&serde_json::json!({
             "operation": operation, "output": original,
         }))?;
         let mut connection = self.lock()?;
         connection.write_transaction(|tx| {
             if let Some(existing) = retained_candidates(tx, operation, &original)?.into_iter().next() {
-                if existing.candidate.item == candidate {
+                if existing.checked_item()? == &candidate && existing.selection == selection {
                     return Ok(existing.candidate);
                 }
                 return Err(StoreError::OperationOriginMismatch);
@@ -102,11 +118,13 @@ impl Store {
             let annotation = crate::invocation::HookAnnotation::Pruned {
                 replacement, annotation: String::new(),
             };
+            let mut payload = serde_json::json!({"ordinal": result_event, "annotation": annotation});
+            if let Some(pointer) = pointer {
+                payload["text_pointer"] = pointer.into();
+            }
             tx.execute(
                 "INSERT INTO events(request_id,kind,payload,created_at) VALUES (?1,'model_tool_annotation',?2,?3)",
-                params![operation.request.0, serde_json::to_string(&serde_json::json!({
-                    "ordinal": result_event, "annotation": annotation,
-                }))?, utc_millis()],
+                params![operation.request.0, serde_json::to_string(&payload)?, utc_millis()],
             )?;
             Ok(ModelVisibleItemCandidate {
                 item: candidate, result_event, annotation_event: tx.last_insert_rowid(),
@@ -157,7 +175,52 @@ const MODEL_EVENTS: &str =
 
 pub(super) struct RetainedCandidate {
     candidate: ModelVisibleItemCandidate,
+    selection: Option<TextSelection>,
     extra: Option<String>,
+}
+
+#[derive(PartialEq)]
+struct TextSelection {
+    pointer: String,
+    receipt: serde_json::Value,
+}
+
+// Use the same projection for first publication, callback validation and
+// retained replay. A changed selector or receipt is a different publication
+// even when the selected strings happen to match.
+fn project_output(
+    operation: &OperationId,
+    canonical: &Item,
+    receipt: serde_json::Value,
+    pointer: Option<&str>,
+) -> Result<(Item, Option<TextSelection>)> {
+    let kind = output_kind(canonical)?;
+    if let Some(pointer) = pointer {
+        let text = receipt
+            .pointer(pointer)
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| {
+                StoreError::Json(serde::de::Error::custom(
+                    "model output selector must resolve to a string",
+                ))
+            })?;
+        Ok((
+            Item::tool_output_text(&operation.call, kind, text),
+            Some(TextSelection {
+                pointer: pointer.to_owned(),
+                receipt,
+            }),
+        ))
+    } else {
+        Ok((
+            Item::tool_output(
+                &operation.call,
+                kind,
+                &crate::turn::JobOutput::Completed(Ok(receipt)),
+            ),
+            None,
+        ))
+    }
 }
 
 impl RetainedCandidate {
@@ -213,6 +276,7 @@ impl ModelEvent {
         struct Annotation {
             ordinal: i64,
             annotation: crate::invocation::HookAnnotation,
+            text_pointer: Option<String>,
             #[serde(flatten)]
             extra: Metadata,
         }
@@ -236,19 +300,25 @@ impl ModelEvent {
         else {
             return Ok(None);
         };
+        let (item, selection) = project_output(
+            operation,
+            canonical,
+            replacement,
+            annotation.text_pointer.as_deref(),
+        )?;
         let candidate = ModelVisibleItemCandidate {
-            item: Item::tool_output(
-                &operation.call,
-                output_kind(canonical)?,
-                &crate::turn::JobOutput::Completed(Ok(replacement)),
-            ),
+            item,
             result_event: self.result_event,
             annotation_event: self.annotation_event,
         };
         if selected.is_some_and(|requested| requested.item != candidate.item) {
             return Ok(None);
         }
-        Ok(Some(RetainedCandidate { candidate, extra }))
+        Ok(Some(RetainedCandidate {
+            candidate,
+            selection,
+            extra,
+        }))
     }
 }
 
@@ -349,6 +419,32 @@ pub(super) fn model_output_projection(
     operation: &OperationId,
     canonical: &Item,
 ) -> Result<Option<ModelVisibleItemCandidate>> {
+    Ok(qualified_output(connection, operation, canonical)?.map(|retained| retained.candidate))
+}
+
+pub(super) fn reflected_output(
+    connection: &Connection,
+    operation: &OperationId,
+    canonical: &Item,
+) -> Result<Option<Item>> {
+    let Some(retained) = qualified_output(connection, operation, canonical)? else {
+        return Ok(None);
+    };
+    Ok(Some(match retained.selection {
+        Some(selection) => Item::tool_output(
+            &operation.call,
+            output_kind(canonical)?,
+            &crate::turn::JobOutput::Completed(Ok(selection.receipt)),
+        ),
+        None => retained.candidate.item,
+    }))
+}
+
+fn qualified_output(
+    connection: &Connection,
+    operation: &OperationId,
+    canonical: &Item,
+) -> Result<Option<RetainedCandidate>> {
     let candidates = retained_candidates(connection, operation, canonical)?;
     if candidates.is_empty() {
         return unprojected(operation, canonical);
@@ -378,7 +474,7 @@ pub(super) fn model_output_projection(
     context::validate_canonical_history(connection, std::slice::from_ref(&occurrence))?;
     for candidate in candidates {
         match context::apply_model_candidate(&occurrence, &candidate) {
-            Ok(_) => return Ok(Some(candidate.candidate)),
+            Ok(_) => return Ok(Some(candidate)),
             Err(StoreError::Context(crate::context::ContextError::Replay(
                 crate::context::ContextReplayRejection::InvalidMembership,
             ))) => continue,
@@ -738,6 +834,15 @@ mod tests {
 
     #[test]
     fn projection_is_retained_before_history_and_retry_is_idempotent() {
+        check_publication_retry(None);
+    }
+
+    #[test]
+    fn text_projection_reopens_with_exact_receipt_and_selector() {
+        check_publication_retry(Some("/output"));
+    }
+
+    fn check_publication_retry(pointer: Option<&str>) {
         struct Directory(std::path::PathBuf);
         impl Drop for Directory {
             fn drop(&mut self) {
@@ -752,13 +857,33 @@ mod tests {
         let path = directory.0.join("store.sqlite");
         let store = Store::open(&path).unwrap();
         let (host, operation, original) = settled(&store, false);
-        let replacement = serde_json::json!({"output":"authored presentation"});
-        let first = store
-            .publish_model_output_projection(&operation, replacement.clone())
-            .unwrap();
-        let retry = store
-            .publish_model_output_projection(&operation, replacement.clone())
-            .unwrap();
+        let replacement = serde_json::json!({"output":"authored presentation", "same":"authored presentation", "id":1});
+        let publish = |store: &Store| match pointer {
+            None => store.publish_model_output_projection(&operation, replacement.clone()),
+            Some(path) => store.publish_model_output_text(&operation, replacement.clone(), path),
+        };
+        for invalid in ["/missing", "/id"] {
+            assert!(
+                store
+                    .publish_model_output_text(&operation, replacement.clone(), invalid)
+                    .is_err()
+            );
+        }
+        let first = publish(&store).unwrap();
+        let retry = publish(&store).unwrap();
+        if pointer.is_some() {
+            assert_eq!(first.item.0["output"], "authored presentation");
+            let mut other = replacement.clone();
+            other["id"] = serde_json::json!(2);
+            for (view, path) in [(other, "/output"), (replacement.clone(), "/same")] {
+                assert!(matches!(
+                    store.publish_model_output_text(&operation, view, path),
+                    Err(StoreError::OperationOriginMismatch)
+                ));
+            }
+        } else {
+            assert_eq!(first.item.0["output"], replacement.to_string());
+        }
         assert_eq!(first.result_event, retry.result_event);
         assert!(store.model_output_projection(&operation).unwrap().is_none());
         drop(store);
@@ -781,9 +906,7 @@ mod tests {
                 .unwrap(),
             Some(original)
         );
-        let resumed = store
-            .publish_model_output_projection(&operation, replacement)
-            .unwrap();
+        let resumed = publish(&store).unwrap();
         assert_eq!(resumed.result_event, first.result_event);
         store
             .append_operation_output(&operation, &operation.request, &operation.request)

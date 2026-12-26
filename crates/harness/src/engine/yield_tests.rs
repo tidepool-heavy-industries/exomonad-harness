@@ -39,7 +39,7 @@ impl Provider for StrictHost {
     }
     fn all_tools(&self) -> Vec<serde_json::Value> {
         if self.collision {
-            vec![yield_tool_schema()]
+            vec![yield_tool_schema(ResponsesRoute::ChatGptPlan)]
         } else {
             vec![]
         }

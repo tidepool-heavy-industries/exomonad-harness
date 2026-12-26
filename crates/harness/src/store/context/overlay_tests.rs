@@ -144,6 +144,42 @@ fn commit(fixture: &Fixture, draft: &ContextDraft) -> ContextCommitReceipt {
 }
 
 #[test]
+fn authored_result_edit_wins_over_selected_presentation_and_preserves_original() {
+    let fixture = fixture(Store::memory().unwrap());
+    let store = &fixture.store;
+    store
+        .publish_model_output_text(
+            &fixture.completed,
+            json!({"page": "presented page", "resultRef": "exact"}),
+            "/page",
+        )
+        .unwrap();
+    let operation_at = |head: &RequestId| {
+        history(&store.lock().unwrap(), head, true)
+            .unwrap()
+            .into_iter()
+            .find(|row| row.output_operation.as_ref() == Some(&fixture.completed))
+            .unwrap()
+    };
+    let initial = operation_at(&fixture.head);
+    let output = store
+        .project_retained_outputs(&[initial])
+        .unwrap()
+        .pop()
+        .unwrap()
+        .unwrap();
+    assert_eq!(output.into_parts().0.0["output"], "presented page");
+    let receipt = commit(
+        &fixture,
+        &draft(&fixture.snapshot, "verbose result", TRIMMED),
+    );
+    let edited = operation_at(&receipt.head);
+    assert_eq!(edited.item.0["output"], "verbose result");
+    assert_eq!(project_bodies(&edited).unwrap().0["output"], TRIMMED);
+    assert!(store.project_retained_outputs(&[edited]).unwrap()[0].is_none());
+}
+
+#[test]
 fn completed_result_trims_inside_protected_group_without_waiting_for_pending() {
     let fixture = fixture(Store::memory().unwrap());
     assert!(fixture.snapshot.document.blocks.iter().any(|block| matches!(block,

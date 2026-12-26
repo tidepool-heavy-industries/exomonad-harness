@@ -117,6 +117,9 @@ impl EncodingMap {
             }
             projected.tools = tools.into();
         }
+        if profile == ToolEncodingProfile::FunctionResults {
+            projected.omission = manifest.omission.clone();
+        }
         Ok((projected, Self { profile, rows }))
     }
 

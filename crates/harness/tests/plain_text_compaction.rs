@@ -250,9 +250,10 @@ async fn plain_text_handoff_keeps_instructions_recent_user_and_effort() {
             .any(|item| item.0["content"] == "recent user")
     );
     assert!(successor.iter().any(|item| {
-        item.0["content"]
-            .as_str()
-            .is_some_and(|text| text.contains("The task is to finish Echo."))
+        item.0["role"] == "assistant"
+            && item.0["content"]
+                .as_str()
+                .is_some_and(|text| text.contains("The task is to finish Echo."))
     }));
     assert!(!successor.iter().any(|item| {
         item.0["content"]

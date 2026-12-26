@@ -22,17 +22,28 @@ are refused locally rather than relying on the service's silent ignores.
 The official Responses guide limits custom tools to apply_patch. This initial
 profile admits function tools only; notebook adaptation belongs to the host's
 pinned advertised surface. Incoming calls must satisfy that same profile before
-parsing or dispatch can discard unsupported fields. Developer policy requires
-known authored-message evidence before positional system-role projection.
-The canonical history is unchanged by wire projection.
+parsing or dispatch can discard unsupported fields. Message roles pass through
+unchanged. A developer message remains a developer message on the wire and
+does not confer system authority. The host owns any framing that distinguishes
+trusted guidance from ordinary user input.
 
 Responses reasoning effort supports none, low, high and max. Medium is not
 silently mapped to high. The thinking guide's reasoning_content examples use
 Chat Completions; Responses retains reasoning item content instead. The tool
 schema guide describes strict mode under the beta Chat endpoint, while the
 Responses guide lists function support without an explicit strict-mode
-promise. Local strict schema validation is retained; offline checks do not
-prove the service enforces those schemas.
+promise.
+
+For hosted functions with authored schemas, the DeepSeek declaration omits
+`strict`. Its closed objects require only the fields the author marked required.
+Optional fields can be omitted, and required nullable fields retain their null
+alternative. The selected manifest is recorded before HTTP serialization,
+including in the replay evidence. The host checks submitted values against
+the issuing schema, reports undeclared fields and preserves authored nulls.
+A host may itself require every key, as in Tidepool's request-bound
+`reply` decoder. Its nullable placeholders remain required on both routes.
+Older strict declarations remain valid for replay. The ChatGPT route still
+requires strict declarations.
 
 A run retains its nonsecret route, protocol, endpoint, credential source and
 limits. Rehydration revalidates that contract; historical absence remains
