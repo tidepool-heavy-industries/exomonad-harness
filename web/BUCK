@@ -18,6 +18,14 @@ WEB_TEST_SRCS = glob(["src/**/*"], exclude = ["src/generated/**"]) + [
     "vite.config.ts",
 ]
 
+WEB_BROWSER_TEST_SRCS = glob(["e2e/**/*.ts"]) + [
+    "e2e/fixtures.mjs",
+    "package.json",
+    "package-lock.json",
+    "playwright.config.ts",
+    "tsconfig.browser.json",
+]
+
 # This independent source-only leaf uses the production input boundary. Generated
 # schema/npm/compilation outputs enter downstream actions, preserving acyclicity.
 BROWSER_IDENTITY_SRCS = WEB_PRODUCTION_SRCS + [
@@ -39,5 +47,6 @@ browser_contract()
 
 web_action(name = "check", script = "check:production", output = "check.txt", srcs = WEB_PRODUCTION_SRCS)
 web_action(name = "check_tests", script = "check:tests", output = "check-tests.txt", srcs = WEB_TEST_SRCS)
+web_action(name = "check_browser", script = "check:browser", output = "check-browser.txt", srcs = WEB_BROWSER_TEST_SRCS)
 web_action(name = "test", script = "test", output = "test.log", srcs = WEB_TEST_SRCS)
 web_action(name = "dist", script = "build", output = "dist", srcs = WEB_PRODUCTION_SRCS, is_directory = True)

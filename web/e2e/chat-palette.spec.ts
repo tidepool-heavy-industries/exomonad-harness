@@ -29,6 +29,7 @@ for (const palette of ['live-patina', 'solarized']) {
         expect(after - before).toBeGreaterThan(80)
         await info.attach('reading-space', { body: JSON.stringify({ before, after, gained: after - before }), contentType: 'application/json' })
       }
+      await page.getByLabel('Tool activity group', { exact: true }).locator(':scope > summary').click()
       await page.locator('[data-sequence="2"]').evaluate(element => element.scrollIntoView({ block: 'start' }))
       const tool = page.getByRole('region', { name: 'haskell tool call' })
       await expect(tool.locator('.tool-result-excerpt')).toContainText('Compilation failed')

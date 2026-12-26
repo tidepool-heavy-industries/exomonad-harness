@@ -74,6 +74,7 @@ test('interrupted partial tool arguments remain visible without becoming a compl
     origin: modelOrigin, requestId: block.request, itemId: 'partial', channel: 'tool_arguments', index: '0', text, version: '1', streaming: false, overflow: false, committedHash: null,
   }] }, chatEntries: [] })
   await chooseWorker(page)
+  await page.getByLabel('Tool activity group', { exact: true }).locator(':scope > summary').click()
   const preview = page.getByRole('region', { name: 'Tool call tool call' })
   await expect(preview.getByLabel('Arguments', { exact: true })).toHaveText(text)
   await expect(preview.getByText('Interrupted input preview')).toBeVisible()

@@ -17,7 +17,7 @@ fi
 export PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1
 [[ -f .buckconfig.local ]] || { echo "run scripts/buck2-configure.sh after materializing the declared closures" >&2; exit 2; }
 buck="${HARNESS_BUCK2:-$(nix eval --raw ".#packages.$web_system.buck2.outPath")/bin/buck2}"
-"$buck" build --local-only -c remote.enabled=false //web:check //web:test
+"$buck" build --local-only -c remote.enabled=false //web:check //web:check_tests //web:check_browser //web:test
 export HARNESS_BROWSER_ASSETS
 HARNESS_BROWSER_ASSETS="$("$buck" build --local-only -c remote.enabled=false //web:dist --show-full-simple-output -v 0)"
 [[ "$HARNESS_BROWSER_ASSETS" = /* && "$HARNESS_BROWSER_ASSETS" != *$'\n'* && -s "$HARNESS_BROWSER_ASSETS/browser-bundle.json" ]] || {
@@ -33,7 +33,7 @@ trap 'rm -rf -- "$task_cache"' EXIT
 cp -R "$cache_source/." "$task_cache/"
 chmod -R u+w "$task_cache"
 (cd web && npm ci --offline --ignore-scripts --cache "$task_cache" --no-audit --no-fund)
-(cd web && npm run check:browser && npm run test:tooling)
+(cd web && npm run test:tooling)
 export HARNESS_BROWSER_RUN_ID="$(date -u +%Y%m%dT%H%M%S)-$$"
 export HARNESS_BROWSER_EVIDENCE_DIR="$repo_root/target/gui-browser/runs/$HARNESS_BROWSER_RUN_ID"
 mkdir -p "$HARNESS_BROWSER_EVIDENCE_DIR"

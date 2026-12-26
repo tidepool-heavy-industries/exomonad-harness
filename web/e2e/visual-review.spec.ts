@@ -19,6 +19,7 @@ for (const width of [1280, 390, 320]) {
     await expect(firstField).toBeFocused()
     await expect.poll(() => firstField.evaluate(element => { const rect = element.getBoundingClientRect(); return document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2) === element })).toBe(true)
     await capture(page, info, 'pending-form')
+    await page.getByLabel('Tool activity group', { exact: true }).locator(':scope > summary').click()
     const cell = page.getByRole('region', { name: 'haskell tool call' })
     await cell.getByRole('heading', { name: 'haskell', exact: true }).scrollIntoViewIfNeeded()
     await capture(page, info, 'tool-source')

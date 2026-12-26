@@ -16,6 +16,7 @@ for (const width of [1280, 320]) {
       return entry
     })
     await openChat(page, request, chatEntries)
+    await page.getByLabel('Tool activity group', { exact: true }).locator(':scope > summary').click()
     const blocks = [page.locator('.message-content-markdown .message-code-block pre'), page.locator('.tool-source pre'), page.locator('.tool-results pre')]
     for (const block of blocks) {
       await expect(block).toHaveCount(1)

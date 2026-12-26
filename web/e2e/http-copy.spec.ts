@@ -18,6 +18,7 @@ test('HTTP chat copies exact source with keyboard and preserves selection and dr
     await page.goto('http://harness-http.test:4387/')
     await expect(page.getByRole('heading', { name: 'Tree', exact: true })).toBeVisible()
     await chooseWorker(page)
+    await page.getByLabel('Tool activity group', { exact: true }).locator(':scope > summary').click()
     expect(await page.evaluate(() => ({ secure: window.isSecureContext, clipboard: typeof navigator.clipboard }))).toEqual({ secure: false, clipboard: 'undefined' })
     const composer = page.getByRole('textbox', { name: /^Message / })
     await composer.fill('Keep this draft')
