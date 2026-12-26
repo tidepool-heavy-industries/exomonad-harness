@@ -2,7 +2,7 @@
 use super::{ResponsesProtocol, ResponsesRoute, TransportError};
 use serde::{Deserialize, Serialize};
 use std::{path::PathBuf, sync::Arc};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{Semaphore, SemaphorePermit, TryAcquireError};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -136,7 +136,7 @@ impl NativeTransportContract {
 pub struct NativeTransportAdmission(Arc<Admitted>);
 struct Admitted {
     contract: NativeTransportContract,
-    permits: Arc<Semaphore>,
+    permits: Semaphore,
 }
 impl NativeTransportAdmission {
     /// Revalidates a retained nonsecret contract. Reuse this handle for all run
@@ -144,7 +144,7 @@ impl NativeTransportAdmission {
     pub fn rehydrate(contract: NativeTransportContract) -> Result<Self, TransportError> {
         contract.validate()?;
         Ok(Self(Arc::new(Admitted {
-            permits: Arc::new(Semaphore::new(contract.limits.max_inflight)),
+            permits: Semaphore::new(contract.limits.max_inflight),
             contract,
         })))
     }
@@ -160,11 +160,20 @@ impl NativeTransportAdmission {
     pub fn contract(&self) -> &NativeTransportContract {
         &self.0.contract
     }
-    pub(crate) async fn acquire(&self) -> Result<OwnedSemaphorePermit, TransportError> {
+    pub(super) async fn acquire(
+        &self,
+        on_wait: impl FnOnce(),
+    ) -> Result<SemaphorePermit<'_>, TransportError> {
+        // An actual failed acquisition establishes contention. A sampled
+        // permit count can race a release or another caller.
+        match self.0.permits.try_acquire() {
+            Ok(permit) => return Ok(permit),
+            Err(TryAcquireError::Closed) => return Err(TransportError::InvalidAdmission),
+            Err(TryAcquireError::NoPermits) => on_wait(),
+        }
         self.0
             .permits
-            .clone()
-            .acquire_owned()
+            .acquire()
             .await
             .map_err(|_| TransportError::InvalidAdmission)
     }

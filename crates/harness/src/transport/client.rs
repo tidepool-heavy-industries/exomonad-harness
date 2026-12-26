@@ -565,6 +565,31 @@ fn observed_utc_ms() -> Option<u64> {
         .map(|elapsed| elapsed.as_millis().min(u64::MAX as u128) as u64)
 }
 
+struct PermitWait {
+    started: std::time::Instant,
+    request_id: crate::model::RequestId,
+    route: ResponsesRoute,
+    max_inflight: usize,
+}
+
+impl PermitWait {
+    fn trace(&self, state: &'static str, queue_ms: Option<u64>) {
+        tracing::info!(
+            target: "harness::runtime_cost",
+            request_id = %self.request_id.0,
+            route = ?self.route,
+            max_inflight = self.max_inflight,
+            provider_permit = state,
+            queue_ms,
+            "provider admission"
+        );
+    }
+}
+
+fn elapsed_ms(started: std::time::Instant) -> u64 {
+    started.elapsed().as_millis().min(u64::MAX as u128) as u64
+}
+
 /// One request-owned receipt publishes diagnostics synchronously on producer
 /// drop, independently of provider-output backpressure and without another task.
 struct ObservationGuard {
@@ -572,7 +597,7 @@ struct ObservationGuard {
     publisher: Option<tokio::sync::oneshot::Sender<super::TransportObservation>>,
     started: Option<std::time::Instant>,
     body_started: Option<std::time::Instant>,
-    queued: Option<std::time::Instant>,
+    queued: Option<PermitWait>,
     framer: SseFramer,
 }
 impl ObservationGuard {
@@ -608,8 +633,39 @@ impl ObservationGuard {
         self.observation.as_mut().expect("active observation")
     }
     fn elapsed_ms(&self) -> Option<u64> {
-        self.started
-            .map(|started| started.elapsed().as_millis().min(u64::MAX as u128) as u64)
+        self.started.map(elapsed_ms)
+    }
+    async fn acquire<'a>(
+        &mut self,
+        admission: &'a super::NativeTransportAdmission,
+        request_id: &crate::model::RequestId,
+    ) -> Result<tokio::sync::SemaphorePermit<'a>, TransportError> {
+        let started = std::time::Instant::now();
+        let permit = admission
+            .acquire(|| {
+                let wait = PermitWait {
+                    started,
+                    request_id: request_id.clone(),
+                    route: admission.contract().route,
+                    max_inflight: admission.contract().limits.max_inflight,
+                };
+                wait.trace("waiting", None);
+                self.queued = Some(wait);
+            })
+            .await;
+        let summary = self.summary();
+        summary.queue_ms = Some(elapsed_ms(started));
+        let state = match &permit {
+            Ok(_) => "acquired",
+            Err(_) => {
+                summary.end = super::ResponseEnd::AdmissionFailed;
+                "refused"
+            }
+        };
+        if let Some(wait) = self.queued.take() {
+            wait.trace(state, self.summary().queue_ms);
+        }
+        permit
     }
     fn headers(&mut self, response: &reqwest::Response, token: &str, account: &str) {
         let headers = super::TransportObservation::response(response, token, account);
@@ -654,17 +710,16 @@ impl ObservationGuard {
             return;
         };
         self.framer.observe_tail(&mut summary);
+        if let Some(wait) = self.queued.take() {
+            summary.queue_ms = Some(elapsed_ms(wait.started));
+            wait.trace("abandoned", summary.queue_ms);
+        }
         if let Some(started) = self.started {
-            summary.total_ms = Some(started.elapsed().as_millis().min(u64::MAX as u128) as u64);
+            summary.total_ms = Some(elapsed_ms(started));
             summary.completed_at_unix_ms = observed_utc_ms();
-            if summary.queue_ms.is_none() {
-                summary.queue_ms = self
-                    .queued
-                    .map(|queued| queued.elapsed().as_millis().min(u64::MAX as u128) as u64);
-            }
         }
         if let Some(started) = self.body_started {
-            summary.body_elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+            summary.body_elapsed_ms = elapsed_ms(started);
         }
         if let Some(publisher) = self.publisher.take() {
             let _ = publisher.send(summary);
@@ -705,17 +760,9 @@ pub(super) async fn execute<A: Auth + Clone + 'static>(
             return Err(error);
         }
     };
-    observation.queued = Some(std::time::Instant::now());
-    let _permit = match admission.acquire().await {
-        Ok(permit) => permit,
-        Err(error) => {
-            observation.summary().end = super::ResponseEnd::AdmissionFailed;
-            return Err(error);
-        }
-    };
-    observation.summary().queue_ms = observation
-        .queued
-        .map(|queued| queued.elapsed().as_millis().min(u64::MAX as u128) as u64);
+    let _permit = observation
+        .acquire(&admission, prepared.request_id())
+        .await?;
     let (request, body, _) = prepared.into_dispatch_parts();
     let token = match tokio::task::spawn_blocking(move || auth.access()).await {
         Ok(Ok(token)) => token,

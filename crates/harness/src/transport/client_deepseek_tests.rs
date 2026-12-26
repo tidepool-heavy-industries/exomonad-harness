@@ -350,7 +350,10 @@ async fn deepseek_contract_mismatch_precedes_credentials_and_queue_cancellation_
     let mut prepared = prepare(&store, &queued, request(), selected.clone());
     let observation = prepared.take_transport_observation().unwrap();
     assert!(prepared.take_transport_observation().is_none());
-    let held = selected.acquire().await.unwrap();
+    let held = selected
+        .acquire(|| panic!("expected a free permit"))
+        .await
+        .unwrap();
     let second_client = ResponsesClient::new(auth);
     let mut pending = Box::pin(second_client.create(prepared));
     assert!(futures_util::poll!(&mut pending).is_pending());
@@ -365,7 +368,10 @@ async fn deepseek_contract_mismatch_precedes_credentials_and_queue_cancellation_
     assert_eq!(observed.first_event_ms, None);
     assert_eq!(observed.usage, None);
     drop(held);
-    let _released = selected.acquire().await.unwrap();
+    let _released = selected
+        .acquire(|| panic!("expected a free permit"))
+        .await
+        .unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
 
@@ -528,3 +534,6 @@ async fn deepseek_loopback_is_canonical_bound_and_cannot_reinterpret_prepared_re
         Err(TransportError::InvalidAdmission)
     ));
 }
+
+#[path = "client_queue_tests.rs"]
+mod queue_tests;
