@@ -71,6 +71,15 @@ impl CompactContext<'_> {
         self.pending_calls
     }
 
+    fn source(&self, position: usize) -> Option<&Occurrence> {
+        self.occurrences.get(position).and_then(Option::as_ref)
+    }
+
+    fn pinned(&self, position: usize) -> bool {
+        self.source(position)
+            .is_some_and(|source| source.pin.is_some())
+    }
+
     pub fn select_input(
         &self,
         positions: &[usize],
@@ -170,11 +179,12 @@ impl Compactor for PlainText {
         }
         let mut retained = Vec::new();
         let mut items = Vec::new();
-        for (index, item) in cx.items().iter().enumerate().filter(|(_, item)| {
-            standing_instruction(item)
-                && !item.0["content"]
-                    .as_str()
-                    .is_some_and(|text| text.starts_with(HANDOFF_MARKER))
+        for (index, item) in cx.items().iter().enumerate().filter(|(index, item)| {
+            cx.pinned(*index)
+                || (standing_instruction(item)
+                    && !item.0["content"]
+                        .as_str()
+                        .is_some_and(|text| text.starts_with(HANDOFF_MARKER)))
         }) {
             if let Some(source) = &cx.occurrences[index] {
                 retained.push((items.len(), source.clone()));
@@ -192,7 +202,11 @@ impl Compactor for PlainText {
             .iter()
             .enumerate()
             .rev()
-            .filter(|(_, item)| is_user_message(item))
+            // Startup notes can carry the user wire role. They neither
+            // duplicate a pin nor displace a real human turn after unpinning.
+            .filter(|(index, item)| {
+                is_user_message(item) && !cx.source(*index).is_some_and(|source| source.note)
+            })
         {
             let size = serde_json::to_vec(item)
                 .expect("Item serialization is infallible")
@@ -290,7 +304,7 @@ impl Compactor for Server {
             .items()
             .iter()
             .enumerate()
-            .filter(|(_, item)| is_user_message(item))
+            .filter(|(index, item)| is_user_message(item) || cx.pinned(*index))
         {
             if let Some(source) = &cx.occurrences[index] {
                 retained.push((items.len(), source.clone()));

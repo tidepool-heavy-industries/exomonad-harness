@@ -103,6 +103,9 @@ pub(super) enum ResponseCompleteness {
 /// Presence of a completed record is independent of provider identity availability.
 pub(super) struct RecordedResponseIdentity {
     pub(super) response_id: Option<String>,
+    pub(super) event: i64,
+    pub(super) purpose: Option<super::ProviderRequestPurpose>,
+    pub(super) usage: Usage,
 }
 
 pub(super) fn recorded_response_identity(
@@ -133,6 +136,9 @@ pub(super) fn recorded_response_identity(
     Ok(Some(RecordedResponseIdentity {
         response_id: (!record.response.response_id.is_empty())
             .then_some(record.response.response_id),
+        event,
+        purpose: record.issued.purpose,
+        usage: record.response.usage,
     }))
 }
 

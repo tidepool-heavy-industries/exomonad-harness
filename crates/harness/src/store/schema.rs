@@ -1,6 +1,7 @@
 // Version 16 requires fixed FULL writer durability. Earlier writers refuse it
 // instead of reopening the database with NORMAL after its admission barrier.
-pub const VERSION: u32 = 19;
+// Writers before v20 cannot preserve occurrence retention through a context rewrite.
+pub const VERSION: u32 = 20;
 const FULL_DURABILITY_VERSION: u32 = 16;
 pub const SQL: &str = include_str!("schema.sql");
 const MODEL_REQUEST_INDEXES: &str = "
@@ -158,6 +159,7 @@ pub fn initialize(conn: &mut rusqlite::Connection) -> super::Result<()> {
         "source_position",
         "context_sources",
         "context_note",
+        "context_pin",
         "context_overlays",
         "output_operation",
     ] {

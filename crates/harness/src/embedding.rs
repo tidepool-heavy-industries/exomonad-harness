@@ -79,6 +79,15 @@ pub struct HostIdentity {
     pub incarnation: String,
 }
 
+/// A startup message authored by the embedding. Retention is independent of
+/// speaker, instruction authority and the caller's own unpinned input.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InitialContextNote {
+    pub text: String,
+    pub pin: Option<String>,
+}
+
 /// Historical evidence of one atomic startup publication. References identify
 /// original occurrences; later context edits preserve their identities and do
 /// not change this receipt's recorded text. Possession grants no edit authority.
@@ -89,6 +98,10 @@ pub struct InitialContextPublication {
     pub request: RequestId,
     pub caller_seed: Option<String>,
     pub authored_seed: Option<String>,
+    /// Nonempty for a sectioned publication. The authored reference then
+    /// covers all original occurrences in order.
+    #[serde(default)]
+    pub authored_notes: Vec<InitialContextNote>,
     pub caller_reference: Option<crate::context::ContextReference>,
     pub authored_reference: Option<crate::context::ContextReference>,
 }
@@ -688,6 +701,18 @@ impl Conversation {
         let _admission = self.host.admit().await?;
         self.store
             .seed_initial_context(self.identity(), operation_id, caller_seed, authored_seed)
+    }
+
+    /// Publish separately addressable notes in one idempotent startup operation.
+    pub async fn seed_initial_notes(
+        &self,
+        operation_id: &str,
+        caller_seed: Option<&str>,
+        notes: &[InitialContextNote],
+    ) -> Result<InitialContextPublication, EmbeddedError> {
+        let _admission = self.host.admit().await?;
+        self.store
+            .seed_initial_notes(self.identity(), operation_id, caller_seed, notes)
     }
 
     /// Observe the issuing operation after reattachment, including an earlier

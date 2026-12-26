@@ -82,6 +82,16 @@ earlier attempts and unused grants; passive Store reopen and wake notifications
 grant no inference. Schema 19 retains retry lineage and input continuation intents;
 older bundles refuse the newer schema.
 
+Schema 20 retains named authored notes by occurrence. Prior notes migrate
+without pins. Use `seed_initial_notes` for individually addressable startup
+notes, or stage a pin using an authored note's exact unit version. Transfer
+a key by unpinning its owner and appending its successor in the same patch.
+Eight keys share a 16 KiB UTF-8 budget. The previous text stays unchanged
+until compaction. Retention preserves speaker and instruction authority.
+Plain-text compaction keeps pinned notes independently of recent user messages.
+Automatic compaction checks the prior completed inference across chat turns
+and Store reopen before adding the next human message.
+
 Usage observations serialize as version 2. Cache read/write counters are
 independently optional: `null` means unavailable, while zero means the provider
 reported zero. The usage reader treats zeros in historical unversioned records

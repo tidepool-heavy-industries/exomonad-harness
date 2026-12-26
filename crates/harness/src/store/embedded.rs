@@ -1,7 +1,7 @@
 use super::*;
 use crate::embedding::{
     BindingInitialAuthority, BindingSuccessorAuthority, BindingSuccessorCommit, EmbeddedError,
-    HostIdentity,
+    HostIdentity, InitialContextNote,
 };
 
 enum InputAdmission {
@@ -45,6 +45,8 @@ struct InitialContextSeedManifest {
     version: u32,
     caller_seed: Option<String>,
     authored_seed: Option<String>,
+    #[serde(default)]
+    authored_notes: Vec<InitialContextNote>,
 }
 
 #[derive(serde::Deserialize)]
@@ -59,26 +61,54 @@ fn initial_context_receipt(
     request: RequestId,
     caller_seed: Option<String>,
     authored_seed: Option<String>,
-    references: Vec<crate::context::ContextReference>,
+    authored_notes: Vec<InitialContextNote>,
+    occurrences: Vec<crate::context::Occurrence>,
 ) -> std::result::Result<crate::embedding::InitialContextPublication, EmbeddedError> {
-    let caller_reference = if caller_seed.is_some() {
-        Some(references.first().cloned().ok_or_else(|| {
-            EmbeddedError::Binding("caller seed occurrence is unavailable".into())
-        })?)
-    } else {
-        None
-    };
-    let authored_reference = if authored_seed.as_ref().is_some_and(|text| !text.is_empty()) {
-        Some(
-            references
-                .get(usize::from(caller_seed.is_some()))
-                .cloned()
-                .ok_or_else(|| {
-                    EmbeddedError::Binding("authored seed occurrence is unavailable".into())
-                })?,
+    let invalid = || {
+        EmbeddedError::Binding(
+            "initial context issuance disagrees with retained occurrences".into(),
         )
+    };
+    let caller_count = usize::from(caller_seed.is_some());
+    let authored_count = if authored_notes.is_empty() {
+        usize::from(authored_seed.as_ref().is_some_and(|s| !s.is_empty()))
     } else {
-        None
+        authored_notes.len()
+    };
+    if occurrences.len() != caller_count + authored_count {
+        return Err(invalid());
+    }
+    let (caller, authored) = occurrences.split_at(caller_count);
+    if let Some(text) = &caller_seed {
+        if caller[0].note || caller[0].item.0["content"] != *text || caller[0].pin.is_some() {
+            return Err(invalid());
+        }
+    }
+    for (index, item) in authored.iter().enumerate() {
+        let (text, pin) = match authored_notes.get(index) {
+            Some(note) => (note.text.as_str(), note.pin.as_deref()),
+            None => (authored_seed.as_deref().ok_or_else(invalid)?, None),
+        };
+        if !item.note || item.item.0["content"] != text || item.pin.as_deref() != pin {
+            return Err(invalid());
+        }
+    }
+    let caller_reference = (!caller.is_empty()).then(|| super::context::reference(caller));
+    let authored_reference = (!authored.is_empty()).then(|| super::context::reference(authored));
+    let authored_seed = if authored_notes.is_empty() {
+        authored_seed
+    } else {
+        Some(
+            authored_notes
+                .iter()
+                .map(|n| n.text.as_str())
+                .collect::<Vec<_>>()
+                .join(
+                    "
+
+",
+                ),
+        )
     };
     Ok(crate::embedding::InitialContextPublication {
         issuer: issuer.clone(),
@@ -86,6 +116,7 @@ fn initial_context_receipt(
         request,
         caller_seed,
         authored_seed,
+        authored_notes,
         caller_reference,
         authored_reference,
     })
@@ -98,8 +129,13 @@ impl Store {
         operation_id: &str,
         item: &Item,
     ) -> std::result::Result<RequestId, EmbeddedError> {
-        self.seed_embedded_context_items(identity, operation_id, item, &[(item.clone(), false)])
-            .map(|(request, _)| request)
+        self.seed_embedded_context_items(
+            identity,
+            operation_id,
+            item,
+            &[(item.clone(), false, None)],
+        )
+        .map(|(request, _)| request)
     }
 
     fn seed_embedded_context_items(
@@ -107,9 +143,8 @@ impl Store {
         identity: &HostIdentity,
         operation_id: &str,
         manifest: &Item,
-        items: &[(Item, bool)],
-    ) -> std::result::Result<(RequestId, Vec<crate::context::ContextReference>), EmbeddedError>
-    {
+        items: &[(Item, bool, Option<&str>)],
+    ) -> std::result::Result<(RequestId, Vec<crate::context::Occurrence>), EmbeddedError> {
         if operation_id.is_empty() {
             return Err(EmbeddedError::Binding(
                 "empty context seed operation ID".into(),
@@ -141,7 +176,7 @@ impl Store {
                     return Err(EmbeddedError::ConflictingSeed);
                 }
                 let request = RequestId(request);
-                let references = super::context::request_references(tx, &request)?;
+                let references = super::context::request_occurrences(tx, &request)?;
                 return Ok((request, references));
             }
             let started: bool = tx.query_row(
@@ -156,7 +191,7 @@ impl Store {
                 return Err(EmbeddedError::SeedRequiresFreshConversation);
             }
             let request = RequestId(uuid::Uuid::new_v4().to_string());
-            for (position, (item, _)) in items.iter().enumerate() {
+            for (position, (item, _, _)) in items.iter().enumerate() {
                 output_publication::require_ordinary(item, &request, position as i64)?;
             }
             // Synthetic settled history is not an admitted model round.
@@ -164,11 +199,11 @@ impl Store {
                 "INSERT INTO requests(id,parent_id,branch,created_at) VALUES (?1,NULL,?2,?3)",
                 params![request.0, identity.actor.0, utc_millis()],
             )?;
-            for (position, (item, authored)) in items.iter().enumerate() {
+            for (position, (item, authored, pin)) in items.iter().enumerate() {
                 let item_hash = Self::put_item_tx(tx, item)?;
                 tx.execute(
-                    "INSERT INTO request_items(request_id,position,item_hash,context_note) VALUES (?1,?2,?3,?4)",
-                    params![request.0, position as i64, item_hash.0, authored],
+                    "INSERT INTO request_items(request_id,position,item_hash,context_note,context_pin) VALUES (?1,?2,?3,?4,?5)",
+                    params![request.0, position as i64, item_hash.0, authored, pin],
                 )?;
             }
             tx.execute(
@@ -180,7 +215,7 @@ impl Store {
                  VALUES (?1,?2,?3,?4,?5,?6)",
                 params![identity.run, identity.actor.0, identity.incarnation, operation_id, request.0, hash.0],
             )?;
-            let references = super::context::request_references(tx, &request)?;
+            let references = super::context::request_occurrences(tx, &request)?;
             Ok((request, references))
         })
     }
@@ -192,23 +227,58 @@ impl Store {
         caller_seed: Option<&str>,
         authored_seed: Option<&str>,
     ) -> std::result::Result<crate::embedding::InitialContextPublication, EmbeddedError> {
-        let manifest = Item(serde_json::json!({
-            "type": "initial_context_seed", "version": 1, "caller_seed": caller_seed, "authored_seed": authored_seed,
-        }));
+        self.publish_initial_context(identity, operation_id, caller_seed, authored_seed, &[])
+    }
+
+    pub(crate) fn seed_initial_notes(
+        &self,
+        identity: &HostIdentity,
+        operation_id: &str,
+        caller_seed: Option<&str>,
+        notes: &[InitialContextNote],
+    ) -> std::result::Result<crate::embedding::InitialContextPublication, EmbeddedError> {
+        if notes.is_empty() || notes.iter().any(|note| note.text.is_empty()) {
+            return Err(EmbeddedError::Binding(
+                "sectioned startup requires nonempty notes".into(),
+            ));
+        }
+        self.publish_initial_context(identity, operation_id, caller_seed, None, notes)
+    }
+
+    fn publish_initial_context(
+        &self,
+        identity: &HostIdentity,
+        operation_id: &str,
+        caller_seed: Option<&str>,
+        authored_seed: Option<&str>,
+        notes: &[InitialContextNote],
+    ) -> std::result::Result<crate::embedding::InitialContextPublication, EmbeddedError> {
+        let manifest = if notes.is_empty() {
+            Item(serde_json::json!({
+                "type": "initial_context_seed", "version": 1, "caller_seed": caller_seed, "authored_seed": authored_seed,
+            }))
+        } else {
+            Item(serde_json::json!({
+                "type": "initial_context_seed", "version": 2, "caller_seed": caller_seed, "authored_notes": notes,
+            }))
+        };
+        let message =
+            |text: &str| Item(serde_json::json!({"type":"message","role":"user","content":text}));
         let mut items = Vec::new();
         if let Some(text) = caller_seed {
-            items.push((
-                Item(serde_json::json!({"type":"message","role":"user","content":text})),
-                false,
-            ));
+            items.push((message(text), false, None));
         }
         if let Some(text) = authored_seed.filter(|text| !text.is_empty()) {
-            items.push((
-                Item(serde_json::json!({"type":"message","role":"user","content":text})),
-                true,
-            ));
+            items.push((message(text), true, None));
         }
-        let (request, references) =
+        let mut budget = super::context::retention::Budget::default();
+        for note in notes {
+            if let Some(key) = &note.pin {
+                budget.add(key, note.text.len())?;
+            }
+            items.push((message(&note.text), true, note.pin.as_deref()));
+        }
+        let (request, occurrences) =
             self.seed_embedded_context_items(identity, operation_id, &manifest, &items)?;
         initial_context_receipt(
             identity,
@@ -216,7 +286,8 @@ impl Store {
             request,
             caller_seed.map(str::to_owned),
             authored_seed.map(str::to_owned),
-            references,
+            notes.to_vec(),
+            occurrences,
         )
     }
 
@@ -239,12 +310,13 @@ impl Store {
             ).optional()?;
             let Some((request, manifest)) = retained else { return Ok(None); };
             let manifest: InitialContextSeedManifest = serde_json::from_str(&manifest).map_err(StoreError::from)?;
-            if manifest.version != 1 {
+            if !matches!((manifest.version, manifest.authored_notes.is_empty()), (1, true) | (2, false))
+                || manifest.version == 2 && manifest.authored_seed.is_some() {
                 return Err(EmbeddedError::Binding("unsupported initial context publication format".into()));
             }
             let request = RequestId(request);
-            let references = super::context::request_references(tx, &request)?;
-            initial_context_receipt(issuer, operation_id, request, manifest.caller_seed, manifest.authored_seed, references).map(Some)
+            let references = super::context::request_occurrences(tx, &request)?;
+            initial_context_receipt(issuer, operation_id, request, manifest.caller_seed, manifest.authored_seed, manifest.authored_notes, references).map(Some)
         })
     }
 

@@ -20,6 +20,7 @@ use std::collections::{HashMap, HashSet};
 mod compaction_reconciliation;
 mod portability_note;
 mod retained_exchange;
+pub(super) mod retention;
 mod transactions;
 pub(super) use compaction_reconciliation::{CompactionItem, reconcile as reconcile_compaction};
 
@@ -185,7 +186,7 @@ pub(crate) fn retained_history(
         UNION ALL SELECT r.parent_id,l.depth+1 FROM requests r JOIN lineage l ON r.id=l.id
         WHERE r.parent_id IS NOT NULL AND (?2=0 OR NOT EXISTS(
             SELECT 1 FROM session_state s WHERE s.session_id='harness:compaction:'||l.id))
-    ) SELECT l.id,ri.position,ri.item_hash,i.json,COALESCE(ri.source_request,ri.request_id),COALESCE(ri.source_position,ri.position),ri.context_sources,ri.context_note,ri.context_overlays,ri.output_operation
+    ) SELECT l.id,ri.position,ri.item_hash,i.json,COALESCE(ri.source_request,ri.request_id),COALESCE(ri.source_position,ri.position),ri.context_sources,ri.context_note,ri.context_overlays,ri.output_operation,ri.context_pin
     FROM lineage l LEFT JOIN requests r ON r.id=l.id
     LEFT JOIN request_items ri ON ri.request_id=r.id LEFT JOIN items i ON i.hash=ri.item_hash
     WHERE r.id IS NULL OR ri.position IS NOT NULL
@@ -246,7 +247,7 @@ fn ordered_occurrences(c: &Connection, retained: &[Occurrence]) -> Result<Vec<Oc
 }
 
 pub(crate) fn request_occurrences(c: &Connection, request: &RequestId) -> Result<Vec<Occurrence>> {
-    query_occurrences(c, "SELECT ri.request_id,ri.position,ri.item_hash,i.json,COALESCE(ri.source_request,ri.request_id),COALESCE(ri.source_position,ri.position),ri.context_sources,ri.context_note,ri.context_overlays,ri.output_operation
+    query_occurrences(c, "SELECT ri.request_id,ri.position,ri.item_hash,i.json,COALESCE(ri.source_request,ri.request_id),COALESCE(ri.source_position,ri.position),ri.context_sources,ri.context_note,ri.context_overlays,ri.output_operation,ri.context_pin
         FROM request_items ri JOIN items i ON i.hash=ri.item_hash WHERE ri.request_id=?1 ORDER BY ri.position", [&request.0])
 }
 
@@ -268,7 +269,7 @@ pub(super) fn occurrences_for_requests(
             .collect::<Vec<_>>()
             .join(",");
         let sql = format!(
-            "SELECT ri.request_id,ri.position,ri.item_hash,i.json,COALESCE(ri.source_request,ri.request_id),COALESCE(ri.source_position,ri.position),ri.context_sources,ri.context_note,ri.context_overlays,ri.output_operation FROM request_items ri JOIN items i ON i.hash=ri.item_hash WHERE ri.request_id IN ({placeholders}) ORDER BY ri.request_id,ri.position"
+            "SELECT ri.request_id,ri.position,ri.item_hash,i.json,COALESCE(ri.source_request,ri.request_id),COALESCE(ri.source_position,ri.position),ri.context_sources,ri.context_note,ri.context_overlays,ri.output_operation,ri.context_pin FROM request_items ri JOIN items i ON i.hash=ri.item_hash WHERE ri.request_id IN ({placeholders}) ORDER BY ri.request_id,ri.position"
         );
         occurrences.extend(query_occurrences(
             c,
@@ -308,6 +309,7 @@ pub(super) fn query_occurrences(
                     .transpose()?
                     .unwrap_or_default(),
                 note: row.get(7)?,
+                pin: row.get(10)?,
                 overlays: row
                     .get::<_, Option<String>>(8)?
                     .map(|raw| serde_json::from_str(&raw))
@@ -319,6 +321,9 @@ pub(super) fn query_occurrences(
                     .transpose()?,
             };
             super::output_publication::validate_occurrence(&occurrence)?;
+            if occurrence.pin.is_some() && !removable_note(&occurrence) {
+                return Err(ContextError::UnsupportedState.into());
+            }
             Ok(occurrence)
         })?
         .collect()
@@ -767,19 +772,8 @@ fn output_editable(c: &Connection, call: Option<&Occurrence>, output: &Occurrenc
     }
 }
 
-/// Issue references from the existing provenance owner, under the publisher's
-/// transaction. Text bodies and labels never participate in target resolution.
-pub(super) fn request_references(
-    c: &Connection,
-    request: &RequestId,
-) -> Result<Vec<ContextReference>> {
-    Ok(request_occurrences(c, request)?
-        .iter()
-        .map(|occurrence| reference(std::slice::from_ref(occurrence)))
-        .collect())
-}
-
-fn reference(items: &[Occurrence]) -> ContextReference {
+/// An ordered group and its individual occurrences share the same identity issuer.
+pub(super) fn reference(items: &[Occurrence]) -> ContextReference {
     ContextReference(
         serde_json::to_string(&items.iter().map(|i| &i.origin).collect::<Vec<_>>())
             .expect("origin serialization"),
@@ -1576,7 +1570,7 @@ pub(crate) fn insert_occurrence(
             position: occurrence.position,
         });
     }
-    tx.execute("INSERT INTO request_items(request_id,position,item_hash,source_request,source_position,context_sources,context_note,context_overlays,output_operation) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",params![request.0,position,occurrence.hash.0,occurrence.origin.request.0,occurrence.origin.position,serde_json::to_string(&occurrence.sources)?,occurrence.note,serde_json::to_string(&occurrence.overlays)?,occurrence.output_operation.as_ref().map(serde_json::to_string).transpose()?])?;
+    tx.execute("INSERT INTO request_items(request_id,position,item_hash,source_request,source_position,context_sources,context_note,context_overlays,output_operation,context_pin) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",params![request.0,position,occurrence.hash.0,occurrence.origin.request.0,occurrence.origin.position,serde_json::to_string(&occurrence.sources)?,occurrence.note,serde_json::to_string(&occurrence.overlays)?,occurrence.output_operation.as_ref().map(serde_json::to_string).transpose()?,occurrence.pin])?;
     Ok(())
 }
 
@@ -1827,6 +1821,7 @@ pub(super) fn publish_recovery_projection(
                 },
                 sources: vec![reference(std::slice::from_ref(&occurrence))],
                 note: false,
+                pin: None,
                 overlays: Vec::new(),
             });
         }
@@ -2365,6 +2360,7 @@ impl Store {
                             && entry.hash == occurrence.hash
                             && entry.sources == occurrence.sources
                             && entry.note == occurrence.note
+                            && entry.pin == occurrence.pin
                             && entry.overlays == occurrence.overlays
                     })
             {
@@ -2387,6 +2383,12 @@ impl Store {
             version: record.version,
             original_operation: record.original_operation.unwrap_or(record.operation),
             prefix,
+            pins: record
+                .prefix
+                .iter()
+                .enumerate()
+                .filter_map(|(i, entry)| entry.pin.clone().map(|key| (i, key)))
+                .collect(),
             prefix_origins: (record.version >= 4)
                 .then(|| {
                     record
@@ -2513,7 +2515,15 @@ impl Store {
                 .iter()
                 .map(|(item, sources, note, overlays)| (item, sources, note, overlays))
                 .collect::<Vec<_>>();
-            if evidence.version >= 4 {
+            if !evidence.pins.is_empty() {
+                serde_json::to_string(&(
+                    prefix,
+                    &evidence.model,
+                    evidence.next_effort,
+                    &evidence.prefix_origins,
+                    &evidence.pins,
+                ))?
+            } else if evidence.version >= 4 {
                 serde_json::to_string(&(
                     prefix,
                     &evidence.model,
@@ -2801,6 +2811,7 @@ impl Store {
                         output_operation: None,
                         sources: sources.clone(),
                         note: *note,
+                        pin: None,
                         overlays: overlays.clone(),
                         origin: Origin {
                             request: RequestId(String::new()),
@@ -2920,6 +2931,7 @@ impl Store {
                             output_operation: None,
                             sources: sources.clone(),
                             note: true,
+                            pin: None,
                             overlays: Vec::new(),
                         });
                     }
@@ -2933,7 +2945,11 @@ impl Store {
                 }
             }
         }
+        if let Some(evidence) = replay {
+            retention::restore(&mut rewritten, &evidence.pins)?;
+        }
         if let Some(transaction) = transaction {
+            retention::apply(&mut rewritten, &transaction.patch)?;
             retained_exchange::append_changes(tx, snapshot, &transaction.patch, &mut rewritten)?;
         }
         if let Some(model) = &draft.next_model {
@@ -2944,6 +2960,7 @@ impl Store {
         let selected_model = draft.next_model.as_deref().or(current.model.as_deref());
         let mut prospective = rewritten.clone();
         prospective.extend_from_slice(&all[snapshot.prefix.len()..]);
+        retention::validate(&prospective)?;
         // Publish through the output owner before checking the prospective
         // view. A refusal rolls this terminal and its exact occurrence back
         // with the rest of the context transaction.
@@ -2976,12 +2993,12 @@ impl Store {
         }
         let text_changed = rewritten
             .iter()
-            .map(|i| (&i.hash, &i.sources, i.note, &i.overlays))
+            .map(|i| (&i.hash, &i.sources, i.note, &i.overlays, &i.pin))
             .collect::<Vec<_>>()
             != snapshot
                 .prefix
                 .iter()
-                .map(|i| (&i.hash, &i.sources, i.note, &i.overlays))
+                .map(|i| (&i.hash, &i.sources, i.note, &i.overlays, &i.pin))
                 .collect::<Vec<_>>();
         let model_changed = draft
             .next_model
@@ -3011,6 +3028,7 @@ impl Store {
                 hash: i.hash.clone(),
                 sources: i.sources.clone(),
                 note: i.note,
+                pin: i.pin.clone(),
                 overlays: i.overlays.clone(),
                 origin: Some(if i.origin.request.0.is_empty() {
                     Origin {
@@ -3141,6 +3159,8 @@ struct PrefixEvidence {
     hash: ItemHash,
     sources: Vec<ContextReference>,
     note: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pin: Option<String>,
     #[serde(default)]
     overlays: Vec<ContextTextOverlay>,
     #[serde(default)]
@@ -3154,10 +3174,11 @@ fn legacy_candidate_matches(
     snapshot: &ContextSnapshot,
 ) -> Result<bool> {
     if let Some(evidence) = replay {
-        if evidence
-            .prefix
-            .iter()
-            .any(|(_, _, _, overlays)| !overlays.is_empty())
+        if !evidence.pins.is_empty()
+            || evidence
+                .prefix
+                .iter()
+                .any(|(_, _, _, overlays)| !overlays.is_empty())
         {
             return Ok(false);
         }

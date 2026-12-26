@@ -40,6 +40,7 @@ impl Provider for NoTools {
 struct Script {
     inputs: Arc<Mutex<Vec<ResponsesRequest>>>,
     turns: Mutex<VecDeque<Result<ResponsesTurn, TransportError>>>,
+    pause_summary: Option<tokio::sync::mpsc::UnboundedSender<RequestId>>,
 }
 #[async_trait::async_trait]
 impl ResponsesTransport for Script {
@@ -52,6 +53,14 @@ impl ResponsesTransport for Script {
         prepared: PreparedProviderRequest,
     ) -> Result<ResponsesTurn, TransportError> {
         self.inputs.lock().unwrap().push(prepared.request().clone());
+        if let Some(started) = &self.pause_summary {
+            assert_eq!(
+                prepared.purpose(),
+                crate::store::ProviderRequestPurpose::TextSummary
+            );
+            started.send(prepared.request_id().clone()).unwrap();
+            return std::future::pending().await;
+        }
         self.turns
             .lock()
             .unwrap()
@@ -91,6 +100,7 @@ fn engine(
         Script {
             inputs: inputs.clone(),
             turns: Mutex::new(turns.into()),
+            pause_summary: None,
         },
         store,
         Arc::new(JobScheduler::new(1).unwrap()),
@@ -170,6 +180,463 @@ pub(super) fn authorize_exact_restart(store: &Store, identity: &HostIdentity) {
 }
 fn incoming() -> tokio::sync::mpsc::UnboundedReceiver<DurableMailboxWake> {
     tokio::sync::mpsc::unbounded_channel().1
+}
+
+fn tool_free_turn(id: &str, input_tokens: Option<u64>) -> ResponsesTurn {
+    let mut turn = final_turn();
+    turn.response_id = id.into();
+    turn.usage.input_tokens = input_tokens;
+    turn
+}
+
+async fn tool_free_round(
+    store: &Arc<Store>,
+    id: &str,
+    input: &Item,
+    turns: Vec<Result<ResponsesTurn, TransportError>>,
+) -> (RequestId, Vec<ResponsesRequest>) {
+    let identity = identity();
+    let envelope = store
+        .admit_embedded_input(&identity, id, "human", input)
+        .unwrap();
+    let (engine, requests) = engine(store.clone(), &identity, turns);
+    let mut driver = engine
+        .with_plain_text_compaction(NonZeroU64::new(50).unwrap())
+        .into_embedded_rounds()
+        .unwrap();
+    let EmbeddedRoundReadiness::Selected(selection) = driver.next_round().unwrap() else {
+        panic!("admitted input must select a round");
+    };
+    let (_cancel, cancellation) = watch::channel(false);
+    let settlement = driver
+        .run_round(selection, cancellation, incoming())
+        .await
+        .unwrap();
+    let completion = settlement
+        .original_completion()
+        .expect("completed inference");
+    let head = completion.head_request.clone();
+    assert_eq!(
+        store
+            .embedded_round_frontier(&identity)
+            .unwrap()
+            .settled_head
+            .as_ref(),
+        Some(&head)
+    );
+    assert_eq!(
+        store
+            .envelope(envelope)
+            .unwrap()
+            .unwrap()
+            .delivered_request
+            .as_ref(),
+        Some(&head)
+    );
+    assert!(matches!(
+        driver.next_round().unwrap(),
+        EmbeddedRoundReadiness::Waiting(EmbeddedRoundWait::NoPendingWork)
+    ));
+    (head, std::mem::take(&mut *requests.lock().unwrap()))
+}
+
+#[tokio::test]
+async fn tool_free_compaction_uses_previous_answer_after_reopen_before_fresh_inbox() {
+    let path = path();
+    let old = Item::user_text("earlier context ".repeat(2000));
+    {
+        let store = Arc::new(Store::open(&path).unwrap());
+        store.bind_embedded_actor(&identity(), None).unwrap();
+        let (_, requests) = tool_free_round(
+            &store,
+            "first",
+            &old,
+            vec![Ok(tool_free_turn("first-answer", Some(50)))],
+        )
+        .await;
+        assert_eq!(requests.len(), 1);
+    }
+    let store = Arc::new(Store::open(&path).unwrap());
+    // Too large to fit the handoff's bounded recent-user selection.
+    let fresh = Item::user_text("fresh question ".repeat(4000));
+    let (head, requests) = tool_free_round(
+        &store,
+        "second",
+        &fresh,
+        vec![
+            Ok(tool_free_turn("handoff", Some(999))),
+            Ok(tool_free_turn("second-answer", None)),
+        ],
+    )
+    .await;
+    assert_eq!(requests.len(), 2, "one summary followed by one inference");
+    assert_eq!(requests[0].tools_allowed, Some(vec![]));
+    assert!(requests[0].input.contains(&old));
+    assert!(!requests[0].input.contains(&fresh));
+    let inference = &requests[1];
+    assert_eq!(inference.tools_allowed, None);
+    assert!(!inference.input.contains(&old));
+    assert_eq!(
+        inference
+            .input
+            .iter()
+            .filter(|item| **item == fresh)
+            .count(),
+        1
+    );
+    assert!(store.is_compaction_boundary(&head).unwrap());
+    // The summary's large usage and the first answer must not substitute for
+    // the second answer's missing usage, even though history has grown.
+    let (_, third) = tool_free_round(
+        &store,
+        "third",
+        &Item::user_text("go on"),
+        vec![Ok(final_turn())],
+    )
+    .await;
+    assert_eq!(third.len(), 1);
+    assert!(third[0].input.contains(&fresh));
+    drop(store);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[tokio::test]
+async fn tool_free_compaction_preserves_only_the_pinned_startup_occurrence_after_reopen() {
+    use crate::embedding::InitialContextNote;
+    let path = path();
+    let notice = Item::user_text("stable-notice");
+    let projected = Item::user_text("[Agent-authored context note]\nstable-notice");
+    let first_question = Item::user_text("begin");
+    let seed = {
+        let store = Arc::new(Store::open(&path).unwrap());
+        store.bind_embedded_actor(&identity(), None).unwrap();
+        let seed = store
+            .seed_initial_notes(
+                &identity(),
+                "seed",
+                None,
+                &[
+                    InitialContextNote {
+                        text: "stable-notice".into(),
+                        pin: None,
+                    },
+                    InitialContextNote {
+                        text: "stable-notice".into(),
+                        pin: Some("orientation".into()),
+                    },
+                ],
+            )
+            .unwrap();
+        // Keep the recent user messages small so a role-only fallback would
+        // erroneously retain both startup notes.
+        let mut answer = tool_free_turn("first-answer", Some(50));
+        answer.items[0].0["content"][0]["text"] = json!("old answer ".repeat(3000));
+        let (_, requests) =
+            tool_free_round(&store, "first", &first_question, vec![Ok(answer)]).await;
+        assert_eq!(
+            requests[0]
+                .input
+                .iter()
+                .filter(|item| **item == projected)
+                .count(),
+            2
+        );
+        seed
+    };
+    let head = {
+        let store = Arc::new(Store::open(&path).unwrap());
+        let (head, requests) = tool_free_round(
+            &store,
+            "second",
+            &Item::user_text("continue"),
+            vec![Ok(tool_free_turn("handoff", None)), Ok(final_turn())],
+        )
+        .await;
+        assert_eq!(requests.len(), 2);
+        assert!(store.is_compaction_boundary(&head).unwrap());
+        assert_eq!(
+            requests[1]
+                .input
+                .iter()
+                .filter(|item| **item == projected)
+                .count(),
+            1
+        );
+        assert!(requests[1].input.contains(&first_question));
+        head
+    };
+    let store = Store::open(&path).unwrap();
+    let history = store.history_occurrences(&head).unwrap();
+    let notes = history
+        .iter()
+        .filter(|item| item.item == notice)
+        .collect::<Vec<_>>();
+    assert_eq!(notes.len(), 1);
+    let retained = notes[0];
+    assert!(retained.note);
+    assert_eq!(retained.pin.as_deref(), Some("orientation"));
+    assert_eq!(retained.origin.request, seed.request);
+    assert_eq!(retained.origin.position, 1);
+    assert_eq!(retained.request, head);
+    assert_eq!(retained.position, 0);
+    drop(store);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[tokio::test]
+async fn tool_free_compaction_skips_missing_and_below_threshold_input() {
+    for tokens in [None, Some(49)] {
+        let store = Arc::new(Store::memory().unwrap());
+        store.bind_embedded_actor(&identity(), None).unwrap();
+        let old = Item::user_text("prior input ".repeat(2000));
+        let (previous, first) = tool_free_round(
+            &store,
+            "first",
+            &old,
+            vec![Ok(tool_free_turn("first-answer", tokens))],
+        )
+        .await;
+        assert_eq!(first.len(), 1);
+        // Legacy accounting totals are independent of the observed response.
+        store
+            .set_usage(
+                &previous,
+                StoredUsage {
+                    input_tokens: 999,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let (head, second) = tool_free_round(
+            &store,
+            "second",
+            &Item::user_text("go on"),
+            vec![Ok(final_turn())],
+        )
+        .await;
+        assert_eq!(second.len(), 1);
+        assert!(second[0].input.contains(&old));
+        assert!(!store.is_compaction_boundary(&head).unwrap());
+    }
+}
+
+#[tokio::test]
+async fn tool_free_compaction_retries_only_after_history_grows_across_reopen() {
+    for outcome in ["failed", "no_progress"] {
+        let path = path();
+        let old = Item::user_text("earlier context ".repeat(2000));
+        {
+            let store = Arc::new(Store::open(&path).unwrap());
+            store.bind_embedded_actor(&identity(), None).unwrap();
+            tool_free_round(
+                &store,
+                "first",
+                &old,
+                vec![Ok(tool_free_turn("first-answer", Some(50)))],
+            )
+            .await;
+            let summary = if outcome == "failed" {
+                Err(TransportError::Authentication)
+            } else {
+                let mut oversized = tool_free_turn("oversized", Some(1));
+                oversized.items[0].0["content"][0]["text"] = json!("x".repeat(50_000));
+                Ok(oversized)
+            };
+            let question = Item::user_text("continue");
+            let (head, second) = tool_free_round(
+                &store,
+                "second",
+                &question,
+                vec![summary, Ok(tool_free_turn("second-answer", Some(50)))],
+            )
+            .await;
+            assert_eq!(second.len(), 2);
+            assert!(!second[0].input.contains(&question));
+            assert!(second[1].input.contains(&old));
+            assert!(second[1].input.contains(&question));
+            assert!(!store.is_compaction_boundary(&head).unwrap());
+        }
+        let store = Arc::new(Store::open(&path).unwrap());
+        let growth = Item::user_text("more context ".repeat(2000));
+        let (_, third) = tool_free_round(
+            &store,
+            "third",
+            &growth,
+            vec![Ok(tool_free_turn("third-answer", Some(50)))],
+        )
+        .await;
+        assert_eq!(third.len(), 1);
+        assert!(third[0].input.contains(&old));
+        assert!(third[0].input.contains(&growth));
+        let (head, fourth) = tool_free_round(
+            &store,
+            "fourth",
+            &Item::user_text("continue"),
+            vec![Ok(tool_free_turn("handoff", None)), Ok(final_turn())],
+        )
+        .await;
+        assert_eq!(fourth.len(), 2);
+        assert!(fourth[0].input.contains(&growth));
+        assert!(store.is_compaction_boundary(&head).unwrap());
+        let attempts = store
+            .events(None)
+            .unwrap()
+            .into_iter()
+            .filter(|event| event.kind == "compaction_attempt")
+            .map(|event| {
+                serde_json::from_str::<serde_json::Value>(&event.payload).unwrap()["outcome"]
+                    .clone()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(attempts, [json!(outcome), json!("applied")]);
+        drop(store);
+        std::fs::remove_file(path).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn tool_free_compaction_cancellation_leaves_fresh_input_unread() {
+    let path = path();
+    let identity = identity();
+    let store = Arc::new(Store::open(&path).unwrap());
+    store.bind_embedded_actor(&identity, None).unwrap();
+    let old = Item::user_text("prior input ".repeat(2000));
+    tool_free_round(
+        &store,
+        "first",
+        &old,
+        vec![Ok(tool_free_turn("first-answer", Some(50)))],
+    )
+    .await;
+    let fresh = Item::user_text("next");
+    let envelope = store
+        .admit_embedded_input(&identity, "second", "human", &fresh)
+        .unwrap();
+    let (mut engine, requests) = engine(store.clone(), &identity, vec![]);
+    let (started, mut observed) = tokio::sync::mpsc::unbounded_channel();
+    engine.client.pause_summary = Some(started);
+    let mut driver = engine
+        .with_plain_text_compaction(NonZeroU64::new(50).unwrap())
+        .into_embedded_rounds()
+        .unwrap();
+    let EmbeddedRoundReadiness::Selected(selection) = driver.next_round().unwrap() else {
+        panic!("fresh input must start a round")
+    };
+    let (cancel, cancellation) = watch::channel(false);
+    let (settlement, summary) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(
+            driver.run_round(selection, cancellation, incoming()),
+            async {
+                let request = observed.recv().await.expect("summary must start");
+                cancel.send_replace(true);
+                request
+            }
+        )
+    })
+    .await
+    .expect("summary cancellation must settle");
+    let assessment = settlement.unwrap().assessment();
+    assert_eq!(assessment.execution(), RoundExecution::Cancelled);
+    assert_eq!(assessment.cleanup(), RoundCleanup::Confirmed);
+    assert_eq!(requests.lock().unwrap().len(), 1);
+    assert!(!requests.lock().unwrap()[0].input.contains(&fresh));
+    drop(driver);
+    drop(store);
+    let store = Store::open(&path).unwrap();
+    assert_eq!(
+        store.provider_response_state(&summary).unwrap(),
+        Some(crate::store::ProviderResponseState::Interrupted)
+    );
+    assert!(
+        store
+            .envelope(envelope)
+            .unwrap()
+            .unwrap()
+            .delivered_request
+            .is_none()
+    );
+    let head = store
+        .embedded_round_frontier(&identity)
+        .unwrap()
+        .settled_head
+        .unwrap();
+    assert_eq!(assessment.head(), Some(&head));
+    assert!(!store.is_compaction_boundary(&head).unwrap());
+    assert!(
+        store
+            .history_occurrences(&head)
+            .unwrap()
+            .iter()
+            .any(|item| item.item == old)
+    );
+    drop(store);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[tokio::test]
+async fn tool_free_compaction_keeps_fresh_direct_input_by_occurrence() {
+    let store = Arc::new(Store::memory().unwrap());
+    let (engine, requests) = engine(
+        store.clone(),
+        &identity(),
+        vec![
+            Ok(tool_free_turn("first-answer", Some(50))),
+            Ok(tool_free_turn("handoff", None)),
+            Ok(final_turn()),
+        ],
+    );
+    let engine = engine
+        .with_origin(store.standalone_identity(identity().actor))
+        .with_plain_text_compaction(NonZeroU64::new(50).unwrap());
+    let (_cancel, cancellation) = watch::channel(false);
+    let old = Item::user_text("old history ".repeat(2000));
+    let repeated = Item::user_text("same question");
+    let first = engine
+        .run(
+            None,
+            vec![old.clone(), repeated.clone()],
+            cancellation.clone(),
+            tokio::sync::mpsc::unbounded_channel().1,
+        )
+        .await
+        .unwrap();
+    let fresh = Item::user_text("fresh context ".repeat(2000));
+    let second = engine
+        .run(
+            Some(first.head_request.clone()),
+            vec![repeated.clone(), fresh.clone()],
+            cancellation,
+            tokio::sync::mpsc::unbounded_channel().1,
+        )
+        .await
+        .unwrap();
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    assert!(requests[1].input.contains(&old));
+    assert!(!requests[1].input.contains(&fresh));
+    assert_eq!(
+        requests[1]
+            .input
+            .iter()
+            .filter(|item| **item == repeated)
+            .count(),
+        1
+    );
+    assert!(!requests[2].input.contains(&old));
+    assert!(requests[2].input.ends_with(&[repeated.clone(), fresh]));
+    let occurrences = store.history_occurrences(&second.head_request).unwrap();
+    let origins = occurrences
+        .iter()
+        .filter(|item| item.item == repeated)
+        .map(|item| &item.origin.request)
+        .collect::<Vec<_>>();
+    let source = store
+        .request(&second.head_request)
+        .unwrap()
+        .unwrap()
+        .parent
+        .unwrap();
+    assert_eq!(origins, [&first.head_request, &source]);
 }
 
 #[tokio::test]

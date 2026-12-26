@@ -17,6 +17,7 @@ CREATE TABLE IF NOT EXISTS request_items (
  item_hash TEXT NOT NULL REFERENCES items(hash),
  source_request TEXT, source_position INTEGER, context_sources TEXT,
  context_note INTEGER NOT NULL DEFAULT 0,
+ context_pin TEXT,
  context_overlays TEXT,
  output_operation TEXT,
  PRIMARY KEY(request_id, position)

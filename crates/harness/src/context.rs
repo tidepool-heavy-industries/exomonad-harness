@@ -225,6 +225,8 @@ pub(crate) struct Occurrence {
     pub origin: Origin,
     pub sources: Vec<ContextReference>,
     pub note: bool,
+    /// Compaction retention belongs to this occurrence, never to its role or payload.
+    pub pin: Option<String>,
     pub overlays: Vec<ContextTextOverlay>,
 }
 
@@ -276,6 +278,7 @@ pub struct ContextCommitEvidence {
     pub(crate) original_operation: OperationId,
     pub(crate) prefix: Vec<(Item, Vec<ContextReference>, bool, Vec<ContextTextOverlay>)>,
     pub(crate) prefix_origins: Option<Vec<Origin>>,
+    pub(crate) pins: Vec<(usize, String)>,
     pub(crate) retained_exchanges: Vec<RetainedExchangeReference>,
     pub(crate) output: Item,
     pub(crate) invocation: Item,
@@ -360,6 +363,8 @@ pub enum ContextError {
     Portability(ContextPortabilityRejection),
     #[error("context model must be a nonempty resolved model name")]
     InvalidModel,
+    #[error("invalid context retention: {0}")]
+    InvalidRetention(String),
 }
 
 /// Content versions describe visible content, independently of snapshot generation.
@@ -396,11 +401,19 @@ pub struct ContextTextAuthorship {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextPin {
+    pub reference: ContextReference,
+    pub key: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContextInspection {
     pub document: ContextDocument,
     pub text_versions: Vec<ContextTextVersion>,
     pub unit_versions: Vec<ContextUnitVersion>,
     pub authorship: Vec<ContextTextAuthorship>,
+    #[serde(default)]
+    pub pins: Vec<ContextPin>,
 }
 /// An exact retained exchange identity. Store revalidates authority at use.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -451,6 +464,16 @@ pub enum ContextChange {
         expected: String,
     },
     AppendContextNote {
+        text: String,
+        sources: Vec<ContextReference>,
+    },
+    SetContextPin {
+        reference: ContextReference,
+        expected: String,
+        key: Option<String>,
+    },
+    AppendPinnedContextNote {
+        key: String,
         text: String,
         sources: Vec<ContextReference>,
     },
@@ -579,6 +602,7 @@ pub fn inspect_context(document: &ContextDocument) -> ContextInspection {
         text_versions,
         unit_versions,
         authorship: Vec::new(),
+        pins: Vec::new(),
     }
 }
 
@@ -594,6 +618,7 @@ pub fn check_context_patch(
     let mut problems = Vec::new();
     let mut texts = HashSet::new();
     let mut removals = HashSet::new();
+    let mut pin_targets = HashSet::new();
     for change in &patch.changes {
         let (reference, matches, expected) = match change {
             ContextChange::ReplaceContextText {
@@ -623,8 +648,18 @@ pub fn check_context_patch(
             ContextChange::RemoveContextUnit {
                 reference,
                 expected,
+            }
+            | ContextChange::SetContextPin {
+                reference,
+                expected,
+                ..
             } => {
-                if !removals.insert(reference.clone()) {
+                let targets = if matches!(change, ContextChange::SetContextPin { .. }) {
+                    &mut pin_targets
+                } else {
+                    &mut removals
+                };
+                if !targets.insert(reference.clone()) {
                     problems.push(ContextProblem {
                         code: ContextProblemCode::InvalidPatch,
                         reference: Some(reference.clone()),
@@ -643,7 +678,8 @@ pub fn check_context_patch(
                 )
             }
             ContextChange::AppendRetainedExchange { .. } => continue,
-            ContextChange::AppendContextNote { sources, .. } => {
+            ContextChange::AppendContextNote { sources, .. }
+            | ContextChange::AppendPinnedContextNote { sources, .. } => {
                 for source in sources {
                     if !context_has_reference(document, source) {
                         problems.push(ContextProblem {
@@ -683,7 +719,7 @@ pub fn check_context_patch(
             });
         }
     }
-    for (reference, _) in &texts {
+    for reference in texts.iter().map(|(r, _)| r).chain(&pin_targets) {
         if removals.contains(reference) || document.blocks.iter().any(|b| matches!(b, ContextBlock::Native {reference: group, texts: fields, ..} if removals.contains(group) && fields.iter().any(|f| &f.reference == reference))) {
             problems.push(ContextProblem { code: ContextProblemCode::InvalidPatch, reference: Some(reference.clone()), detail: "batch both edits and removes the same unit".into() });
         }
@@ -743,8 +779,9 @@ pub fn check_context_patch(
                     }
                 }
             }
-            ContextChange::AppendRetainedExchange { .. } => {}
-            ContextChange::AppendContextNote { text, sources } => {
+            ContextChange::AppendRetainedExchange { .. } | ContextChange::SetContextPin { .. } => {}
+            ContextChange::AppendContextNote { text, sources }
+            | ContextChange::AppendPinnedContextNote { text, sources, .. } => {
                 result.blocks.push(ContextBlock::Text {
                     reference: None,
                     role: ContextRole::Assistant,

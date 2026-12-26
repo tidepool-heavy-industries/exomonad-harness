@@ -1120,3 +1120,206 @@ fn canonical_authorship_reads_raw_owner_role_and_type_without_selector_inference
         ContextTextAuthor::Unknown
     );
 }
+
+fn pinned(key: &str, body: &str) -> ContextChange {
+    ContextChange::AppendPinnedContextNote {
+        key: key.to_owned(),
+        text: body.to_owned(),
+        sources: vec![],
+    }
+}
+
+#[test]
+fn pins_advance_occurrences_without_rewriting_visible_history_after_reopen() {
+    let path = std::env::temp_dir().join(format!("pin-{}.sqlite", uuid::Uuid::new_v4()));
+    let store = Store::open(&path).unwrap();
+    let (_, first, _) = fixture(&store);
+    let initial = committed(
+        store
+            .commit_context_transaction_guarded(
+                &first,
+                &draft(vec![
+                    ContextChange::AppendContextNote {
+                        text: "same".into(),
+                        sources: vec![],
+                    },
+                    pinned("working", "same"),
+                    pinned("other", "same"),
+                ]),
+                &output(),
+                &[],
+                || false,
+            )
+            .unwrap(),
+    );
+    assert_eq!(initial.appended.len(), 3);
+    let next = next_editor(&store, &initial.head, "next");
+    let view = store.inspect_context(&next).unwrap();
+    assert_eq!(view.pins.len(), 2);
+    assert_eq!(view.pins[0].reference, initial.appended[1]);
+    assert_eq!(view.pins[1].reference, initial.appended[2]);
+    let target = view
+        .unit_versions
+        .iter()
+        .find(|v| v.reference == view.pins[0].reference)
+        .unwrap();
+    let edit = draft(vec![
+        ContextChange::SetContextPin {
+            reference: target.reference.clone(),
+            expected: target.digest.clone(),
+            key: None,
+        },
+        pinned("working", "updated"),
+    ]);
+    let previous = visible(&store, &next.head, &first.operation.origin);
+    let receipt = committed(
+        store
+            .commit_context_transaction_guarded(&next, &edit, &output(), &[], || false)
+            .unwrap(),
+    );
+    drop(store);
+    let store = Store::open(&path).unwrap();
+    let now = visible(&store, &receipt.head, &first.operation.origin);
+    assert_eq!(&now[..previous.len()], &previous);
+    assert_eq!(now.len(), previous.len() + 1);
+    let later = next_editor(&store, &receipt.head, "later");
+    let view = store.inspect_context(&later).unwrap();
+    assert_eq!(view.pins.len(), 2);
+    assert_eq!(view.pins[0].reference, initial.appended[2]);
+    assert_eq!(view.pins[1].reference, receipt.appended[0]);
+    assert_eq!(view.pins[1].key, "working");
+    let evidence = store
+        .context_commit_evidence(&next.operation)
+        .unwrap()
+        .unwrap();
+    assert_eq!(evidence.pins.len(), 2);
+    assert_eq!(evidence.pins[1].1, "working");
+    drop(store);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn pins_refuse_caller_authority_duplicate_names_and_over_budget_batches_atomically() {
+    for changes in [
+        vec![pinned("same", "one"), pinned("same", "two")],
+        vec![pinned("", "empty key")],
+        vec![pinned("huge", &"é".repeat(8193))],
+        (0..9).map(|n| pinned(&format!("a-{n}"), "small")).collect(),
+        vec![],
+    ] {
+        let store = Store::memory().unwrap();
+        let (_, first, _) = fixture(&store);
+        let target = &inspect_context(&first.document).unit_versions[0];
+        let changes = if changes.is_empty() {
+            vec![ContextChange::SetContextPin {
+                reference: target.reference.clone(),
+                expected: target.digest.clone(),
+                key: Some("human".into()),
+            }]
+        } else {
+            changes
+        };
+        let result = store
+            .commit_context_transaction_guarded(&first, &draft(changes), &output(), &[], || false)
+            .unwrap();
+        assert!(
+            matches!(result, ContextTransactionStatus::Rejected(_)),
+            "{result:?}"
+        );
+        assert!(
+            store
+                .history_occurrences(&first.head)
+                .unwrap()
+                .iter()
+                .all(|i| i.pin.is_none())
+        );
+    }
+}
+
+#[test]
+fn pins_upgrade_schema_19_as_unpinned_then_apply_metadata_without_body_edits() {
+    let path = std::env::temp_dir().join(format!("retention-{}.sqlite", uuid::Uuid::new_v4()));
+    let store = Store::open(&path).unwrap();
+    let (_, first, _) = fixture(&store);
+    let initial = committed(
+        store
+            .commit_context_transaction_guarded(
+                &first,
+                &draft(vec![ContextChange::AppendContextNote {
+                    text: "retained".into(),
+                    sources: vec![],
+                }]),
+                &output(),
+                &[],
+                || false,
+            )
+            .unwrap(),
+    );
+    drop(store);
+    let conn = Connection::open(&path).unwrap();
+    conn.execute_batch(
+        "ALTER TABLE request_items DROP COLUMN context_pin;
+                        UPDATE schema_version SET version=19;",
+    )
+    .unwrap();
+    drop(conn);
+    let store = Store::open(&path).unwrap();
+    let edit = next_editor(&store, &initial.head, "pin");
+    let inspection = store.inspect_context(&edit).unwrap();
+    assert!(inspection.pins.is_empty());
+    let note = inspection
+        .unit_versions
+        .iter()
+        .find(|unit| unit.reference == initial.appended[0])
+        .unwrap();
+    let before = visible(&store, &edit.head, &first.operation.origin);
+    let after = committed(
+        store
+            .commit_context_transaction_guarded(
+                &edit,
+                &draft(vec![ContextChange::SetContextPin {
+                    reference: note.reference.clone(),
+                    expected: note.digest.clone(),
+                    key: Some("memory".into()),
+                }]),
+                &output(),
+                &[],
+                || false,
+            )
+            .unwrap(),
+    );
+    assert!(after.changed);
+    assert!(after.appended.is_empty());
+    assert_eq!(
+        before,
+        visible(&store, &after.head, &first.operation.origin)
+    );
+    let later = next_editor(&store, &after.head, "oversize");
+    let pins = store.inspect_context(&later).unwrap().pins;
+    assert_eq!(pins.len(), 1);
+    assert_eq!(pins[0].reference, initial.appended[0]);
+    let outcome = store
+        .commit_context_transaction_guarded(
+            &later,
+            &draft(vec![replacement(
+                &later,
+                "retained",
+                &"x".repeat(16 * 1024 + 1),
+            )]),
+            &output(),
+            &[],
+            || false,
+        )
+        .unwrap();
+    assert!(
+        matches!(outcome, ContextTransactionStatus::Rejected(ref problems)
+        if problems[0].code == ContextProblemCode::InvalidPatch),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        before,
+        visible(&store, &later.head, &first.operation.origin)
+    );
+    drop(store);
+    std::fs::remove_file(path).unwrap();
+}

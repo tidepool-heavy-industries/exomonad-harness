@@ -128,8 +128,17 @@ fn patch_authority(snapshot: &ContextSnapshot, patch: &ContextPatch) -> Vec<Cont
                 .iter()
                 .any(|version| &version.reference == reference))
             .then_some(std::slice::from_ref(reference)),
+            ContextChange::SetContextPin { reference, .. } => {
+                (retention::target(&snapshot.prefix, reference).is_none()
+                    || !inspection
+                        .unit_versions
+                        .iter()
+                        .any(|v| &v.reference == reference))
+                .then_some(std::slice::from_ref(reference))
+            }
             ContextChange::AppendRetainedExchange { .. } => None,
-            ContextChange::AppendContextNote { sources, .. } => {
+            ContextChange::AppendContextNote { sources, .. }
+            | ContextChange::AppendPinnedContextNote { sources, .. } => {
                 for reference in sources {
                     if !context_has_reference(&document, reference) {
                         problems.push(problem(
@@ -236,7 +245,9 @@ fn semantic_problem(error: &ContextError) -> Option<ContextProblem> {
         ContextError::Conflict => ContextProblemCode::Stale,
         ContextError::InvalidReference => ContextProblemCode::Missing,
         ContextError::Ineligible => ContextProblemCode::Ineligible,
-        ContextError::InvalidModel => ContextProblemCode::InvalidPatch,
+        ContextError::InvalidModel | ContextError::InvalidRetention(_) => {
+            ContextProblemCode::InvalidPatch
+        }
         _ => ContextProblemCode::Denied,
     };
     Some(problem(code, None, error.to_string()))
@@ -389,6 +400,7 @@ impl Store {
         validate_identity(&c, &self.store_id, &snapshot.operation.origin)?;
         let mut inspection = inspect_context(&authorized_document(snapshot));
         inspection.authorship = canonical_authorship(snapshot, &inspection.document)?;
+        inspection.pins = retention::inspect(snapshot)?;
         Ok(inspection)
     }
 
@@ -814,6 +826,21 @@ impl Store {
                 },
                 Err(error) => return Err(error),
             };
+            for change in &draft.patch.changes {
+                if let ContextChange::SetContextPin { reference, .. } = change {
+                    // Content digests deliberately exclude retention. A concurrent
+                    // pin-only transaction still invalidates this observation.
+                    let previous = retention::target(&snapshot.prefix, reference);
+                    let current = retention::target(&refreshed.prefix, reference);
+                    if previous.map(|item| &item.pin) != current.map(|item| &item.pin) {
+                        problems.push(problem(
+                            ContextProblemCode::Stale,
+                            Some(reference.clone()),
+                            "pin membership changed since inspection",
+                        ));
+                    }
+                }
+            }
             let document = match check_context_patch(&refreshed.document, &draft.patch) {
                 Ok(document) if problems.is_empty() => document,
                 other => {

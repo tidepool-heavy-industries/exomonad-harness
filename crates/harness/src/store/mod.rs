@@ -1,4 +1,5 @@
 //! Durable SQLite event and content-addressed request store.
+mod compact_due;
 mod compaction;
 pub(crate) mod context;
 pub use context::{EmbeddedConversationHistory, EmbeddedModelResponseState};

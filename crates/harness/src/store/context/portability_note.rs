@@ -415,6 +415,7 @@ mod tests {
             },
             sources: vec![],
             note: false,
+            pin: None,
             overlays: Vec::new(),
         }
     }

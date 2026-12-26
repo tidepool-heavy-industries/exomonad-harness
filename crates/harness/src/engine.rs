@@ -1585,6 +1585,19 @@ impl<A: Auth, P: Provider + 'static, C: ResponsesTransport> Engine<A, P, C> {
                 });
             }
         }
+        let mut previous_usage = match (&head, self.compact_at_input_tokens) {
+            (Some(head), Some(_)) => {
+                let store = self.store.clone();
+                let request = head.clone();
+                let branch = self.config.agent.0.clone();
+                blocking(move || store.prior_inference_usage(&request, &branch)).await?
+            }
+            _ => None,
+        };
+        let direct_inputs = initial
+            .iter()
+            .filter(|item| !item.is_configuration_update())
+            .count();
         let id = RequestId(uuid::Uuid::new_v4().to_string());
         let store = self.store.clone();
         let request = id.clone();
@@ -1631,9 +1644,6 @@ impl<A: Auth, P: Provider + 'static, C: ResponsesTransport> Engine<A, P, C> {
         }
         recovery_cleanup.clear();
         let mut parent = id.clone();
-        let mut compact_due = false;
-        let mut previous_usage = Usage::default();
-        let mut last_text_compaction_attempt_bytes = None;
         let mut request_tools: Option<(
             (
                 crate::transport::ResponsesRoute,
@@ -1653,75 +1663,41 @@ impl<A: Auth, P: Provider + 'static, C: ResponsesTransport> Engine<A, P, C> {
             {
                 return Err(error);
             }
-            // Durable admission stays immediate, but inbox projection belongs
-            // to this inference boundary: every synchronous response operation
-            // now has its output committed, including Async-scheduled wait calls.
-            // True background operations remain independently scheduled.
-            if admit_inbox {
-                if let Err(error) = self.append_unread_envelopes(&parent).await {
-                    return Err(error);
-                }
-            }
-            let request_preparation_started =
-                tracing::enabled!(target: "harness::runtime_cost", tracing::Level::DEBUG)
-                    .then(std::time::Instant::now);
-            let history = match self.read_model_history_window(&parent).await {
-                Ok(history) => history,
-                Err(error) => return Err(error),
-            };
-            let history_bytes = (compact_due
-                && self.compaction_strategy == CompactionStrategy::PlainText)
-                .then(|| {
-                    serde_json::to_vec(&history.items)
-                        .expect("Item serialization is infallible")
-                        .len()
-                });
-            let did_compact = compact_due
-                && (self.compaction_strategy == CompactionStrategy::Server
-                    || last_text_compaction_attempt_bytes.is_none_or(|previous: usize| {
-                        history_bytes
-                            .is_some_and(|bytes| bytes >= previous.saturating_add(previous / 4))
-                    }));
-            if did_compact {
-                let compact_model = history.model.as_deref().unwrap_or(&self.config.model);
-                let successor = match self
+            // Only completed inference establishes usage. Consume that fact
+            // once, even if a request hook restarts preparation.
+            let mut did_compact = false;
+            if let Some(usage) = previous_usage.take().filter(|usage| {
+                usage
+                    .input_tokens
+                    .zip(self.compact_at_input_tokens)
+                    .is_some_and(|(input, threshold)| input >= threshold)
+            }) {
+                let history = self.read_model_history_window(&parent).await?;
+                if let Some(request) = self
                     .compact_window(
                         &parent,
-                        &history,
+                        history,
                         pending,
-                        &previous_usage,
-                        compact_model,
+                        &usage,
+                        if parent == id { direct_inputs } else { 0 },
                         cancellation.clone(),
                     )
-                    .await
+                    .await?
                 {
-                    Ok(request) => request,
-                    Err(error) => return Err(error),
-                };
-                if self.compaction_strategy == CompactionStrategy::PlainText {
-                    last_text_compaction_attempt_bytes = history_bytes;
-                }
-                if let Some(request) = successor {
+                    did_compact = true;
                     parent = request;
                     *observed_head = Some(parent.clone());
                 }
             }
-            // Compaction starts only after synchronous settlement above and
-            // creates no response operations. Refresh delivery at the same safe
-            // boundary for inputs admitted while compaction was running.
-            if did_compact && admit_inbox {
-                if let Err(error) = self.append_unread_envelopes(&parent).await {
-                    return Err(error);
-                }
+            // Mark fresh mail delivered only on the window that will receive
+            // inference. It must never be consumed by a bounded handoff.
+            if admit_inbox {
+                self.append_unread_envelopes(&parent).await?;
             }
-            let history = if did_compact {
-                match self.read_model_history_window(&parent).await {
-                    Ok(history) => history,
-                    Err(error) => return Err(error),
-                }
-            } else {
-                history
-            };
+            let request_preparation_started =
+                tracing::enabled!(target: "harness::runtime_cost", tracing::Level::DEBUG)
+                    .then(std::time::Instant::now);
+            let history = self.read_model_history_window(&parent).await?;
             let pinned_effort = history
                 .items
                 .iter()
@@ -2403,12 +2379,7 @@ impl<A: Auth, P: Provider + 'static, C: ResponsesTransport> Engine<A, P, C> {
             if let Some(error) = deferred_dispatch_error {
                 return Err(error);
             }
-            previous_usage = turn.usage.clone();
-            compact_due = self.compact_at_input_tokens.is_some_and(|threshold| {
-                turn.usage
-                    .input_tokens
-                    .is_some_and(|input| input >= threshold)
-            });
+            previous_usage = Some(turn.usage.clone());
 
             // Typed completion belongs to Engine, not the job scheduler. Seal
             // its validated occurrence before a synchronous context copy needs
@@ -4748,14 +4719,54 @@ impl<A: Auth, P: Provider + 'static, C: ResponsesTransport> Engine<A, P, C> {
     async fn compact_window(
         &self,
         source: &RequestId,
-        window: &HistoryWindow,
+        mut window: HistoryWindow,
         pending: &[PendingCall],
         usage: &Usage,
-        model: &str,
+        direct_inputs: usize,
         cancellation: watch::Receiver<bool>,
     ) -> Result<Option<RequestId>, EngineError> {
         let issued_occurrences = window.occurrences.clone();
+        // Direct inputs were already committed atomically with this request.
+        // Keep their exact occurrences outside the earlier history, including
+        // when their bytes equal a message that the handoff also retains.
+        let mut direct = Vec::with_capacity(direct_inputs);
+        if direct_inputs != 0 {
+            let items = std::mem::take(&mut window.items);
+            let occurrences = std::mem::take(&mut window.occurrences);
+            for (item, occurrence) in items.into_iter().zip(occurrences) {
+                match occurrence {
+                    Some(occurrence)
+                        if occurrence.request == *source
+                            && (occurrence.position as usize) < direct_inputs =>
+                    {
+                        direct.push((item, occurrence));
+                    }
+                    other => {
+                        window.items.push(item);
+                        window.occurrences.push(other);
+                    }
+                }
+            }
+            if direct.len() != direct_inputs {
+                return Err(StoreError::InvalidProviderEvidence(source.clone()).into());
+            }
+        }
         let history = &window.items;
+        let model = window.model.as_deref().unwrap_or(&self.config.model);
+        if self.compaction_strategy == CompactionStrategy::PlainText {
+            let store = self.store.clone();
+            let request = source.clone();
+            let attempted =
+                blocking(move || store.last_text_compaction_attempt_bytes(&request)).await?;
+            if attempted.is_some_and(|previous| {
+                serde_json::to_vec(history)
+                    .expect("Item serialization is infallible")
+                    .len()
+                    < previous.saturating_add(previous / 4)
+            }) {
+                return Ok(None);
+            }
+        }
         let pending_operations = pending
             .iter()
             .map(|call| call.operation.clone())
@@ -4781,6 +4792,7 @@ impl<A: Auth, P: Provider + 'static, C: ResponsesTransport> Engine<A, P, C> {
             .find_map(Item::configuration_effort)
             .ok_or(EngineError::MissingEffortPin)?;
         let server_response = std::sync::Mutex::new(None::<ServerCompactionResponse>);
+        let route = window.contract.response_contract().0;
         let server_compact = |input: CompactionInput| -> ServerCompactFuture<'_> {
             let server_response = &server_response;
             let cancellation = cancellation.clone();
@@ -4795,11 +4807,7 @@ impl<A: Auth, P: Provider + 'static, C: ResponsesTransport> Engine<A, P, C> {
                         .request_instructions(request_provider.as_ref())
                         .to_owned(),
                     tools: self
-                        .compose_tools(
-                            None,
-                            &request_provider.tool_manifest(window.contract.response_contract().0),
-                            window.contract.response_contract().0,
-                        )
+                        .compose_tools(None, &request_provider.tool_manifest(route), route)
                         .map_err(|error| CompactError::Failed(error.to_string()))?,
                     tools_allowed: None,
                     model: model.to_owned(),
@@ -4915,7 +4923,7 @@ impl<A: Auth, P: Provider + 'static, C: ResponsesTransport> Engine<A, P, C> {
                 head_request: Some(source.clone()),
             });
         }
-        let window = match self.compaction_strategy {
+        let mut window = match self.compaction_strategy {
             CompactionStrategy::Server => result?,
             CompactionStrategy::PlainText => match result {
                 Ok(window) => window,
@@ -4960,6 +4968,10 @@ impl<A: Auth, P: Provider + 'static, C: ResponsesTransport> Engine<A, P, C> {
                 .expect("Item serialization is infallible")
                 .len()
         });
+        for (item, occurrence) in direct {
+            window.retained.push((window.items.len(), occurrence));
+            window.items.push(item);
+        }
         let store = self.store.clone();
         let source_for_write = source.clone();
         let successor = request.clone();
