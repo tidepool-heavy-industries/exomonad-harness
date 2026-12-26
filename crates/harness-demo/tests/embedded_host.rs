@@ -414,12 +414,23 @@ impl ResponsesTransport for ResumeAfterInput {
                     .filter(|item| item.0["type"] == "message" && item.0["content"] == "wake me")
                     .count();
                 assert_eq!(input_count, 1, "the durable wake attaches the input once");
+                // A late async result would itself be a valid reason to resume
+                // after the next final. Leave only slow-cell outstanding.
                 vec![Item(json!({
                     "type":"custom_tool_call", "call_id":"fast-cell",
-                    "name":"haskell", "input":"fast", "async":true
+                    "name":"haskell", "input":"fast", "async":false
                 }))]
             }
             3 => {
+                assert_eq!(
+                    current
+                        .input
+                        .iter()
+                        .filter(|item| item.0["type"] == "custom_tool_call_output")
+                        .map(|item| item.0["call_id"].as_str())
+                        .collect::<Vec<_>>(),
+                    [Some("fast-cell")]
+                );
                 self.pending_final.notify_one();
                 vec![Item(json!({
                     "type":"message", "role":"assistant", "phase":"final_answer",
@@ -490,14 +501,7 @@ async fn embedded_final_waits_internally_and_durable_input_resumes_once() {
     let (_cancel, cancellation) = tokio::sync::watch::channel(false);
     let mut running = tokio::spawn(async move {
         engine
-            .run_embedded(
-                None,
-                vec![Item(json!({
-                    "type":"message","role":"user","content":"start"
-                }))],
-                cancellation,
-                wake_rx,
-            )
+            .run_embedded(None, vec![Item::user_text("start")], cancellation, wake_rx)
             .await
     });
     tokio::select! {

@@ -1232,15 +1232,23 @@ async fn refused_context_commit_aborts_publication_and_recovers_without_releasin
 async fn sync_call_missing_from_final_response_is_refused_without_execution() {
     let (mut engine, mut starts, emitted, finish, _) = engine(false);
     Arc::get_mut(&mut engine).unwrap().client.omit_sync = true;
+    let store = engine.store.clone();
     let (_cancel, cancelled) = watch::channel(false);
     let running = tokio::spawn(async move { engine.run(None, vec![], cancelled, mailbox()).await });
     emitted.notified().await;
     assert_eq!(starts.recv().await.unwrap(), "async_work");
     finish.notify_one();
-    assert!(matches!(
-        running.await.unwrap(),
-        Err(EngineError::InvalidFunctionCall)
-    ));
+    // Omitting the first call moves async_work into an already issued slot.
+    // Store rejects that contradiction before synchronous dispatch.
+    let error = running.await.unwrap().unwrap_err();
+    let EngineError::Store(StoreError::ConflictingProviderItem { request, index: 0 }) = &error
+    else {
+        panic!("expected a conflict with the first streamed call: {error:?}");
+    };
+    let items = store.items(request).unwrap();
+    assert!(items.contains(&call("first", "sync_first")));
+    assert!(items.contains(&call("async", "async_work")));
+    assert!(store.recorded_response(request).unwrap().is_none());
     assert!(starts.try_recv().is_err());
 }
 

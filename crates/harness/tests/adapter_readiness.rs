@@ -22,8 +22,11 @@ use harness::{
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{path::PathBuf, sync::Arc};
-use tokio::sync::{Notify, watch};
+use std::{fmt::Debug, path::PathBuf, sync::Arc, time::Duration};
+use tokio::{
+    sync::{Notify, watch},
+    task::JoinHandle,
+};
 
 #[derive(Clone)]
 struct OfflineAuth;
@@ -31,8 +34,10 @@ struct OfflineAuth;
 impl Auth for OfflineAuth {
     fn admission(
         &self,
-    ) -> std::result::Result<harness::transport::NativeTransportAdmission, harness::transport::TransportError>
-    {
+    ) -> std::result::Result<
+        harness::transport::NativeTransportAdmission,
+        harness::transport::TransportError,
+    > {
         harness::transport::NativeTransportAdmission::chatgpt_plan(std::path::PathBuf::from(
             "/offline/synthetic-credential",
         ))
@@ -102,6 +107,50 @@ fn turn(id: &str, items: Vec<Item>) -> ResponsesTurn {
     }
 }
 
+fn background_cell(id: &str, source: &str) -> Item {
+    // The native tool advertises support for background work. Each returned
+    // invocation must independently select it to let the next request proceed.
+    Item(json!({
+        "type": "custom_tool_call", "call_id": id, "name": "cell",
+        "input": source, "async": true
+    }))
+}
+
+async fn bounded<T>(step: &str, wait: impl Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(5), wait)
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for {step}"))
+}
+
+async fn before_exit<T>(
+    engine: &mut JoinHandle<impl Debug>,
+    step: &str,
+    wait: impl Future<Output = T>,
+) -> T {
+    tokio::select! {
+        result = engine => panic!("engine ended before {step}: {result:?}"),
+        value = bounded(step, wait) => value,
+    }
+}
+
+async fn capture_request(
+    engine: &mut JoinHandle<impl Debug>,
+    replay: &ReplayTransport,
+    count: usize,
+) -> ResponsesRequest {
+    before_exit(
+        engine,
+        &format!("request {count}"),
+        replay.wait_requested(count),
+    )
+    .await;
+    let mut requests = replay.recorded_requests();
+    assert_eq!(requests.len(), count, "one request per gate");
+    let current = requests.pop().unwrap();
+    assert_custom_cell_tool(&current);
+    current
+}
+
 fn wait_call(id: &str) -> Item {
     Item(json!({
         "type": "function_call",
@@ -153,12 +202,7 @@ async fn active_cell_survives_three_boundary_envelopes_and_finalizes_durably() {
         stderr: "complete stderr from the resident cell\n".into(),
     };
 
-    let cell_call = Item(json!({
-        "type": "function_call",
-        "call_id": "long-cell-call",
-        "name": "cell",
-        "arguments": "{\"source\":\"long-running source\"}"
-    }));
+    let cell_call = background_cell("long-cell-call", "long-running source");
     let final_call = Item(json!({
         "type": "function_call",
         "call_id": "strict-final-call",
@@ -194,19 +238,18 @@ async fn active_cell_survives_three_boundary_envelopes_and_finalizes_durably() {
     );
     let (_cancel_tx, cancel_rx) = watch::channel(false);
     let (inbox_tx, inbox_rx) = tokio::sync::mpsc::unbounded_channel();
-    let running = tokio::spawn(async move {
+    let mut running = tokio::spawn(async move {
         engine
             .run_finalized::<Reply>(None, vec![], cancel_rx, inbox_rx)
             .await
     });
 
-    replay.wait_requested(1).await;
-    assert_eq!(replay.recorded_requests().len(), 1);
+    capture_request(&mut running, &replay, 1).await;
     replay.release_next();
 
-    cell.wait_started(1).await;
-    replay.wait_requested(2).await;
-    assert_request_lacks(&replay.recorded_requests()[1], "boundary-one");
+    before_exit(&mut running, "cell start", cell.wait_started(1)).await;
+    let request = capture_request(&mut running, &replay, 2).await;
+    assert_request_lacks(&request, "boundary-one");
     assert_eq!(cell.start_count(), 1);
     assert_eq!(cell.cancel_count(), 0);
     assert!(!running.is_finished());
@@ -225,9 +268,9 @@ async fn active_cell_survives_three_boundary_envelopes_and_finalizes_durably() {
     inbox_tx.send(first).expect("signal first envelope");
     replay.release_next();
 
-    replay.wait_requested(3).await;
-    assert_request_contains(&replay.recorded_requests()[2], "boundary-one");
-    assert_request_lacks(&replay.recorded_requests()[2], "boundary-two");
+    let request = capture_request(&mut running, &replay, 3).await;
+    assert_request_contains(&request, "boundary-one");
+    assert_request_lacks(&request, "boundary-two");
     assert_eq!(cell.start_count(), 1);
     assert_eq!(cell.cancel_count(), 0);
     let second = envelope("/root/sender-two", "boundary-two", 2);
@@ -245,9 +288,9 @@ async fn active_cell_survives_three_boundary_envelopes_and_finalizes_durably() {
     inbox_tx.send(second).expect("signal second envelope");
     replay.release_next();
 
-    replay.wait_requested(4).await;
-    assert_request_contains(&replay.recorded_requests()[3], "boundary-two");
-    assert_request_lacks(&replay.recorded_requests()[3], "boundary-three");
+    let request = capture_request(&mut running, &replay, 4).await;
+    assert_request_contains(&request, "boundary-two");
+    assert_request_lacks(&request, "boundary-three");
     assert_eq!(cell.start_count(), 1);
     assert_eq!(cell.cancel_count(), 0);
     let third = envelope("/root/sender-three", "boundary-three", 3);
@@ -265,9 +308,8 @@ async fn active_cell_survives_three_boundary_envelopes_and_finalizes_durably() {
     inbox_tx.send(third).expect("signal third envelope");
     replay.release_next();
 
-    replay.wait_requested(5).await;
-    let requests = replay.recorded_requests();
-    assert_request_contains(&requests[4], "boundary-three");
+    let request = capture_request(&mut running, &replay, 5).await;
+    assert_request_contains(&request, "boundary-three");
     assert_eq!(cell.start_count(), 1);
     assert_eq!(cell.cancel_count(), 0);
     assert!(
@@ -283,10 +325,10 @@ async fn active_cell_survives_three_boundary_envelopes_and_finalizes_durably() {
         .expect("load cell claim")[0]
         .operation
         .clone();
-    let retained_cell_output = scheduler
-        .wait(&operation)
-        .await
-        .expect("cell Job settles before releasing gated response 5");
+    let retained_cell_output =
+        before_exit(&mut running, "cell settlement", scheduler.wait(&operation))
+            .await
+            .expect("cell Job settles before releasing gated response 5");
     assert_eq!(
         retained_cell_output,
         JobOutput::Completed(Ok(
@@ -296,18 +338,17 @@ async fn active_cell_survives_three_boundary_envelopes_and_finalizes_durably() {
     );
     replay.release_next();
 
-    replay.wait_requested(6).await;
-    let requests = replay.recorded_requests();
-    assert_request_contains(&requests[5], "boundary-one");
-    assert_request_contains(&requests[5], "boundary-two");
-    assert_request_contains(&requests[5], "boundary-three");
-    assert_custom_cell_tool(&requests[5]);
-    assert_tool_strict(&requests[5], "finalize");
+    let request = capture_request(&mut running, &replay, 6).await;
+    assert_request_contains(&request, "boundary-one");
+    assert_request_contains(&request, "boundary-two");
+    assert_request_contains(&request, "boundary-three");
+    assert_tool_strict(&request, "finalize");
     assert!(
-        requests[5]
+        request
             .input
             .iter()
-            .any(|item| item.0["call_id"] == "long-cell-call"
+            .any(|item| item.0["type"] == "custom_tool_call_output"
+                && item.0["call_id"] == "long-cell-call"
                 && stored_cell_output_matches(item, &cell_output)),
         "finalize request must include the complete cell output"
     );
@@ -315,7 +356,7 @@ async fn active_cell_survives_three_boundary_envelopes_and_finalizes_durably() {
     assert_eq!(cell.cancel_count(), 0);
     replay.release_next();
 
-    let (completion, reply) = running
+    let (completion, reply) = bounded("typed completion", running)
         .await
         .expect("engine task joins")
         .expect("run_finalized succeeds");
@@ -329,7 +370,7 @@ async fn active_cell_survives_three_boundary_envelopes_and_finalizes_durably() {
     assert_eq!(cell.start_count(), 1);
     assert_eq!(cell.cancel_count(), 0);
     assert!(completion.transcript.iter().any(|item| {
-        item.0["type"] == "function_call_output"
+        item.0["type"] == "custom_tool_call_output"
             && item.0["call_id"] == "long-cell-call"
             && stored_cell_output_matches(item, &cell_output)
     }));
@@ -365,7 +406,7 @@ async fn active_cell_survives_three_boundary_envelopes_and_finalizes_durably() {
         .flat_map(|request| reopened.items(request).expect("load request items"))
         .collect();
     assert!(durable_items.iter().any(|item| {
-        item.0["type"] == "function_call_output"
+        item.0["type"] == "custom_tool_call_output"
             && item.0["call_id"] == "long-cell-call"
             && stored_cell_output_matches(item, &cell_output)
     }));
@@ -373,7 +414,7 @@ async fn active_cell_survives_three_boundary_envelopes_and_finalizes_durably() {
         durable_items
             .iter()
             .filter(|item| {
-                item.0["type"] == "function_call_output" && item.0["call_id"] == "long-cell-call"
+                item.0["type"] == "custom_tool_call_output" && item.0["call_id"] == "long-cell-call"
             })
             .count(),
         1,
@@ -390,12 +431,7 @@ async fn cancelling_pending_cell_releases_execution_without_success_output() {
     let cell = Arc::new(CancelProbeCell::default());
     let store = Arc::new(Store::memory().expect("memory Store"));
     let agent = AgentPath("/root/cancel-barrier".into());
-    let call_item = Item(json!({
-        "type":"function_call",
-        "call_id":"cancelled-cell-call",
-        "name":"cell",
-        "arguments":"{\"source\":\"blocked source\"}"
-    }));
+    let call_item = background_cell("cancelled-cell-call", "blocked source");
     let replay = Arc::new(ReplayTransport::scripted_public_standard_gated([
         turn("cell-admitted", vec![call_item]),
         turn("await-cell", vec![wait_call("await-cancel")]),
@@ -418,34 +454,41 @@ async fn cancelling_pending_cell_releases_execution_without_success_output() {
     let (cancel_tx, cancel_rx) = watch::channel(false);
     let (inbox_tx, inbox_rx) = tokio::sync::mpsc::unbounded_channel();
     drop(inbox_tx);
-    let running = tokio::spawn(async move {
+    let mut running = tokio::spawn(async move {
         engine
             .run_finalized::<Reply>(None, vec![], cancel_rx, inbox_rx)
             .await
     });
     let call = CallId("cancelled-cell-call".into());
 
-    replay.wait_requested(1).await;
+    capture_request(&mut running, &replay, 1).await;
     replay.release_next();
-    cell.wait_started().await;
-    replay.wait_requested(2).await;
+    before_exit(&mut running, "cell start", cell.wait_started()).await;
+    capture_request(&mut running, &replay, 2).await;
     cancel_tx.send(true).expect("signal engine cancellation");
     assert!(matches!(
-        running.await.expect("engine task joins"),
+        bounded("engine cancellation", running)
+            .await
+            .expect("engine task joins"),
         Err(harness::engine::EngineError::Cancelled { .. })
     ));
 
     let claims = store.claims(&call).expect("load original call claims");
     assert_eq!(claims.len(), 1);
     assert_eq!(
-        scheduler.wait(&claims[0].operation).await.unwrap(),
+        bounded(
+            "cancelled cell settlement",
+            scheduler.wait(&claims[0].operation)
+        )
+        .await
+        .unwrap(),
         JobOutput::Cancelled
     );
     assert_eq!(
         scheduler.output(&claims[0].operation).await.unwrap(),
         Some(JobOutput::Cancelled)
     );
-    cell.wait_dropped().await;
+    bounded("cancelled cell drop", cell.wait_dropped()).await;
     assert_eq!(cell.drops.load(std::sync::atomic::Ordering::SeqCst), 1);
     assert_eq!(
         claims[0].state,
@@ -456,7 +499,7 @@ async fn cancelling_pending_cell_releases_execution_without_success_output() {
         .get_item(claims[0].output.as_ref().expect("cancel output retained"))
         .unwrap()
         .unwrap();
-    assert_eq!(retained.0["type"], "function_call_output");
+    assert_eq!(retained.0["type"], "custom_tool_call_output");
     assert_eq!(retained.0["call_id"], call.0);
     assert_eq!(retained.0["output"], "{\"error\":\"job cancelled\"}");
     let original_request = store
@@ -464,7 +507,7 @@ async fn cancelling_pending_cell_releases_execution_without_success_output() {
         .expect("read original claimed request");
     assert!(
         !original_request.iter().any(|item| {
-            item.0["type"] == "function_call_output" && item.0["call_id"] == call.0
+            item.0["type"] == "custom_tool_call_output" && item.0["call_id"] == call.0
         }),
         "cancel-before-release must not append success to the original request"
     );

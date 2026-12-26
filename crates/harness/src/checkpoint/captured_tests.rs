@@ -424,38 +424,45 @@ impl ResponsesTransport for ParentTransport {
         &self,
         request: crate::transport::PreparedProviderRequest,
     ) -> std::result::Result<ResponsesTurn, TransportError> {
-        let first = {
+        let round = {
             let mut sent = self.sent.lock().unwrap();
             sent.push(request.request().clone());
-            sent.len() == 1
+            sent.len()
         };
-        let items = if first {
-            let call = item(
-                json!({"type":"function_call","call_id":"parent-call","name":"capture","arguments":"{}","async":true}),
-            );
-            assert_eq!(
-                call.tool_call().unwrap().unwrap().execution,
-                crate::item::ToolExecution::Asynchronous,
-                "the next model request must begin while captured parent work remains pending"
-            );
-            vec![call]
-        } else {
-            self.waiting
-                .lock()
-                .unwrap()
-                .take()
-                .unwrap()
-                .send(())
-                .unwrap();
-            let mut committed = self.committed.clone();
-            committed
-                .wait_for(|committed| *committed)
-                .await
-                .map_err(|error| TransportError::Stream(error.to_string()))?;
-            vec![final_answer()]
+        let (response_id, items) = match round {
+            1 => {
+                let call = item(
+                    json!({"type":"function_call","call_id":"parent-call","name":"capture","arguments":"{}","async":true}),
+                );
+                assert_eq!(
+                    call.tool_call().unwrap().unwrap().execution,
+                    crate::item::ToolExecution::Asynchronous,
+                    "the next model request must begin while captured parent work remains pending"
+                );
+                ("call", vec![call])
+            }
+            2 => {
+                self.waiting
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .unwrap()
+                    .send(())
+                    .unwrap();
+                let mut committed = self.committed.clone();
+                committed
+                    .wait_for(|committed| *committed)
+                    .await
+                    .map_err(|error| TransportError::Stream(error.to_string()))?;
+                // This request was issued before the output. Even a final answer
+                // must leave a successor to observe the newly committed result.
+                ("provisional", vec![final_answer()])
+            }
+            3 => ("final", vec![final_answer()]),
+            _ => panic!("unexpected parent request {round}"),
         };
         Ok(ResponsesTurn {
-            response_id: if first { "call" } else { "final" }.into(),
+            response_id: response_id.into(),
             items,
             usage: Usage::default(),
         })
@@ -570,9 +577,7 @@ async fn captured_cut_two_child_engines_finish_while_original_provider_call_is_p
         root_engine
             .run(
                 None,
-                vec![item(
-                    json!({"type":"message","role":"user","content":"retained task"}),
-                )],
+                vec![Item::user_text("retained task")],
                 root_cancel_rx,
                 root_mail_rx,
             )
@@ -763,14 +768,21 @@ async fn captured_cut_two_child_engines_finish_while_original_provider_call_is_p
     );
     assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
     assert_eq!(provider.acknowledgments.load(Ordering::SeqCst), 1);
+    assert_eq!(completion.turn.response_id, "final");
     let sent = root_sent.lock().unwrap();
-    assert_eq!(sent.len(), 2);
-    assert!(
-        !sent[1]
+    assert_eq!(sent.len(), 3);
+    for (index, request) in sent.iter().enumerate() {
+        let observed = request
             .input
             .iter()
-            .any(|item| item.0["call_id"] == operation.call.0
-                && item.0["type"] == "function_call_output"),
-        "issued request stays immutable while real output is settled durably"
-    );
+            .filter(|item| {
+                item.0["call_id"] == operation.call.0 && item.0["type"] == "function_call_output"
+            })
+            .count();
+        assert_eq!(
+            observed,
+            usize::from(index == 2),
+            "only the successor sees the settled output, once, at request {index}"
+        );
+    }
 }

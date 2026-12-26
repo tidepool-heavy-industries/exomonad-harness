@@ -1175,19 +1175,7 @@ mod tests {
             assert!(!note.note);
             assert!(note.overlays.is_empty());
             let body = bodies.lock().unwrap()[1].clone();
-            let expected_role = if route == ResponsesRoute::DeepSeek {
-                "system"
-            } else {
-                "developer"
-            };
-            assert!(
-                body["input"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|item| item["role"] == expected_role
-                        && item["content"] == canonical.0["content"])
-            );
+            assert!(body["input"].as_array().unwrap().contains(&canonical.0));
             let annotation_event = store
                 .events(Some(&operation.request))
                 .unwrap()
@@ -1224,6 +1212,16 @@ mod tests {
             let unproved = RequestId(format!("unproved-{route:?}"));
             store.create_request(&unproved, None, "/root").unwrap();
             store.append_items(&unproved, &[canonical.clone()]).unwrap();
+            // The same native developer message is legal on either route, but
+            // identical content cannot transfer the original hook's authorship.
+            let forged = crate::model::OperationId {
+                request: unproved.clone(),
+                ..operation.clone()
+            };
+            assert!(matches!(
+                store.append_model_tool_annotation(&forged, result_event, annotation_event),
+                Err(crate::store::StoreError::InvalidReplayOwnership { event }) if event == result_event
+            ));
             let occurrences = store
                 .history_occurrences(&unproved)
                 .unwrap()
@@ -1231,7 +1229,7 @@ mod tests {
                 .map(Some)
                 .collect::<Vec<_>>();
             let dto = ResponsesRequest {
-                input: vec![canonical],
+                input: vec![canonical.clone()],
                 instructions: "fixed".into(),
                 tools: vec![].into(),
                 tools_allowed: None,
@@ -1240,29 +1238,22 @@ mod tests {
                 session_id: "session".into(),
                 prompt_cache_comparison: None,
             };
-            let result = store.prepare_provider_request(
-                &unproved,
-                &unproved,
-                dto,
-                &occurrences,
-                None,
-                crate::transport::PreparedTransportSelection::component((
-                    ResponsesRoute::DeepSeek,
-                    ResponsesProtocol::Standard,
-                )),
-                crate::store::ProviderRequestPurpose::Inference,
-            );
-            assert!(
-                matches!(
-                    result,
-                    Err(crate::store::PrepareProviderError::Transport(
-                        TransportError::UnsupportedSemantics(
-                            crate::transport::UnsupportedSemantics::Message
-                        )
-                    ))
-                ),
-                "identical unproved occurrence must reach the developer provenance refusal"
-            );
+            let request = store
+                .prepare_provider_request(
+                    &unproved,
+                    &unproved,
+                    dto,
+                    &occurrences,
+                    None,
+                    crate::transport::PreparedTransportSelection::component((
+                        route,
+                        ResponsesProtocol::Standard,
+                    )),
+                    crate::store::ProviderRequestPurpose::Inference,
+                )
+                .unwrap();
+            let body: Value = serde_json::from_slice(request.wire_body()).unwrap();
+            assert_eq!(body["input"], json!([canonical]));
         }
     }
 

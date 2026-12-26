@@ -1,5 +1,5 @@
 use super::*;
-use crate::transport::{ResponsesProtocol, ResponsesRoute};
+use crate::transport::{ResponsesProtocol, ResponsesRoute, StreamInterruption};
 use serde_json::Value;
 use std::{collections::VecDeque, sync::Mutex};
 
@@ -7,7 +7,10 @@ struct Offline;
 impl Auth for Offline {
     fn admission(
         &self,
-    ) -> std::result::Result<crate::transport::NativeTransportAdmission, crate::transport::TransportError> {
+    ) -> std::result::Result<
+        crate::transport::NativeTransportAdmission,
+        crate::transport::TransportError,
+    > {
         crate::transport::NativeTransportAdmission::chatgpt_plan(std::path::PathBuf::from(
             "/offline/synthetic-credential",
         ))
@@ -170,7 +173,28 @@ async fn failure_persistence_error_is_fatal_and_stream_error_is_not_rejection() 
         .run(None, Vec::new(), cancellation.clone(), mailbox())
         .await
         .unwrap_err();
-    assert!(matches!(error, EngineError::Store(_)), "{error}");
+    let EngineError::Secondary(failure) = &error else {
+        panic!("failed recording lost its primary rejection: {error:?}");
+    };
+    assert_eq!(failure.stage(), RoundFailureStage::RejectedRequestRecording);
+    assert!(matches!(
+        failure.source_error(),
+        EngineError::Store(StoreError::Sql(_))
+    ));
+    assert!(matches!(
+        failure.primary(),
+        EngineError::RequestRejected {
+            head_request,
+            error: TransportError::Authentication,
+        } if Some(head_request) == failure.head_request()
+    ));
+    assert!(
+        !store
+            .events(failure.head_request())
+            .unwrap()
+            .iter()
+            .any(|event| event.kind == "request_failed")
+    );
     let (engine, store, _) = self::engine(TransportError::Stream("partial response".into()));
     assert!(matches!(
         engine.run(None, Vec::new(), cancellation, mailbox()).await,
@@ -337,14 +361,24 @@ async fn rejected_request_does_not_continue_after_unconfirmed_external_cancellat
     }
 }
 
+// One empty stream and both automatic retries must fail before the caller
+// observes a durable block requiring a new continuation grant.
+fn interrupted_attempts(cause: StreamInterruption) -> Vec<Result<ResponsesTurn, TransportError>> {
+    (0..3)
+        .map(|_| Err(TransportError::IncompleteResponse(cause)))
+        .collect()
+}
+
 #[tokio::test]
 async fn incomplete_response_retains_pending_frontier_and_requires_explicit_recovery() {
-    use crate::transport::StreamInterruption;
     for cause in [
         StreamInterruption::MissingCompletion,
         StreamInterruption::ReadFailed,
     ] {
-        let (engine, store, requests) = engine(TransportError::IncompleteResponse(cause));
+        let (mut engine, store, requests) = engine(TransportError::IncompleteResponse(cause));
+        let mut attempts = interrupted_attempts(cause);
+        attempts.push(Ok(success()));
+        engine.client.turns = Mutex::new(attempts.into());
         let identity = crate::embedding::HostIdentity {
             run: "interruption".into(),
             actor: AgentPath("/root".into()),
@@ -379,7 +413,16 @@ async fn incomplete_response_retains_pending_frontier_and_requires_explicit_reco
         };
         assert_eq!(recorded.block.request, head_request);
         assert_eq!(actual, cause);
-        assert_eq!(requests.lock().unwrap().len(), 1);
+        assert_eq!(requests.lock().unwrap().len(), 3);
+        assert_eq!(
+            store
+                .events(None)
+                .unwrap()
+                .iter()
+                .filter(|event| event.kind == "model_interrupted")
+                .count(),
+            3
+        );
         let frontier = store.embedded_round_frontier(&identity).unwrap();
         assert!(frontier.settled_head.is_none());
         assert_eq!(frontier.pending_head, Some(head_request.clone()));
@@ -408,11 +451,12 @@ async fn incomplete_response_retains_pending_frontier_and_requires_explicit_reco
                     tokio::sync::mpsc::unbounded_channel().1
                 )
                 .await,
-            Err(EngineError::InferenceBlocked { .. })
+            Err(EngineError::InferenceBlocked { block }) if block == recorded.block
         ));
-        let queued = Item(json!({"type":"message","role":"user","content":"queued after EOF"}));
+        // Mailbox delivery carries no operator Send authority.
+        let queued = Item::user_text("queued after EOF");
         store
-            .admit_embedded_input(&identity, "after-eof", "human", &queued)
+            .add_envelope("worker", &identity.actor.0, "message", &queued, None)
             .unwrap();
         assert!(matches!(
             engine
@@ -423,15 +467,16 @@ async fn incomplete_response_retains_pending_frontier_and_requires_explicit_reco
                     tokio::sync::mpsc::unbounded_channel().1
                 )
                 .await,
-            Err(EngineError::InferenceBlocked { .. })
+            Err(EngineError::InferenceBlocked { block }) if block == recorded.block
         ));
-        assert_eq!(requests.lock().unwrap().len(), 1);
+        assert_eq!(requests.lock().unwrap().len(), 3);
         assert_eq!(store.unread(&identity.actor.0).unwrap().len(), 1);
         let crate::embedding::HostInferenceState::Blocked { block } =
             store.embedded_inference_state(&identity).unwrap()
         else {
             panic!("durable block");
         };
+        assert_eq!(block, recorded.block);
         let recovery = crate::embedding::ClientOperationId(uuid::Uuid::new_v4());
         store
             .enqueue_embedded_command(
@@ -463,14 +508,21 @@ async fn incomplete_response_retains_pending_frontier_and_requires_explicit_reco
             )
             .await
             .unwrap();
-        assert_eq!(requests.lock().unwrap().len(), 2);
+        assert_eq!(requests.lock().unwrap().len(), 4);
         assert_eq!(
             store
                 .authorize_embedded_recovery(&identity, recovery)
                 .unwrap(),
             receipt
         );
-        assert!(requests.lock().unwrap()[1].input.contains(&queued));
+        assert_eq!(
+            requests.lock().unwrap()[3]
+                .input
+                .iter()
+                .filter(|item| **item == queued)
+                .count(),
+            1
+        );
         assert_eq!(
             store
                 .request(&completed.head_request)
@@ -1117,12 +1169,7 @@ fn driver_fixture(
         incarnation: identity.incarnation.clone(),
     });
     store
-        .admit_embedded_input(
-            &identity,
-            "first",
-            "human",
-            &Item(json!({"type":"message","role":"user","content":"first input"})),
-        )
+        .admit_embedded_input(&identity, "first", "human", &Item::user_text("first input"))
         .unwrap();
     (engine, store, identity, requests)
 }
@@ -1232,6 +1279,32 @@ async fn driver_success_and_precancel_have_actual_head_commits() {
         assert_eq!(frontier.settled_head.as_ref(), assessment.head());
         assert!(frontier.pending_head.is_none());
         assert_eq!(requests.lock().unwrap().len(), usize::from(!cancelled));
+        if cancelled {
+            // Pre-cancel settles the head before the inbox projection boundary.
+            assert_eq!(store.unread(&identity.actor.0).unwrap().len(), 1);
+            let (_resume, resumed) = watch::channel(false);
+            let next = selected(&driver);
+            let completed = driver
+                .run_round(next, resumed, driver_mailbox())
+                .await
+                .unwrap();
+            assert_eq!(
+                completed.assessment().execution(),
+                RoundExecution::Completed
+            );
+        }
+        assert!(store.unread(&identity.actor.0).unwrap().is_empty());
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        let first = Item::user_text("first input");
+        assert_eq!(
+            requests[0]
+                .input
+                .iter()
+                .filter(|item| **item == first)
+                .count(),
+            1
+        );
         assert!(matches!(
             driver.next_round().unwrap(),
             EmbeddedRoundReadiness::Waiting(EmbeddedRoundWait::NoPendingWork)
@@ -1266,12 +1339,15 @@ async fn driver_rejection_keeps_issued_head_and_block_despite_queued_input() {
         commit.outcome(),
         crate::store::EmbeddedRoundOutcome::Rejected
     );
+    assert!(store.matches_embedded_settlement_issuer(&identity, commit));
+    assert_eq!(Some(commit.request()), assessment.head());
     store
-        .admit_embedded_input(
-            &identity,
-            "later",
-            "human",
-            &Item(json!({"type":"message","role":"user","content":"later input"})),
+        .add_envelope(
+            "worker",
+            &identity.actor.0,
+            "message",
+            &Item::user_text("passive mail"),
+            None,
         )
         .unwrap();
     let EmbeddedRoundReadiness::Waiting(EmbeddedRoundWait::RecoveryRequired { block }) =
@@ -1281,8 +1357,23 @@ async fn driver_rejection_keeps_issued_head_and_block_despite_queued_input() {
     };
     assert_eq!(
         assessment.inference_obligations(),
-        &[InferenceObligation::RecoverBlock { block }]
+        &[InferenceObligation::RecoverBlock {
+            block: block.clone()
+        }]
     );
+    assert_eq!(commit.request(), &block.request);
+    assert_eq!(store.unread(&identity.actor.0).unwrap().len(), 1);
+    let envelope = store
+        .admit_embedded_input(&identity, "later", "human", &Item::user_text("later input"))
+        .unwrap();
+    assert_eq!(
+        store.embedded_input_continuation(envelope).unwrap(),
+        Some(crate::embedding::InputContinuation::Granted { block })
+    );
+    assert!(matches!(
+        driver.next_round().unwrap(),
+        EmbeddedRoundReadiness::Selected(_)
+    ));
     assert_eq!(requests.lock().unwrap().len(), 1);
 }
 
@@ -1394,17 +1485,15 @@ async fn driver_completed_head_commit_preserves_independently_issued_block() {
 #[tokio::test]
 async fn driver_interrupted_and_failed_reports_keep_original_cause_and_actual_block() {
     for interrupted in [true, false] {
-        let error = if interrupted {
-            TransportError::IncompleteResponse(
-                crate::transport::StreamInterruption::MissingCompletion,
-            )
+        let turns = if interrupted {
+            interrupted_attempts(StreamInterruption::MissingCompletion)
         } else {
-            TransportError::ProviderStreamFailure {
+            vec![Err(TransportError::ProviderStreamFailure {
                 event: crate::transport::ProviderStreamFailureEvent::Error,
                 diagnostic: None,
-            }
+            })]
         };
-        let (engine, store, identity, requests) = driver_fixture(vec![Err(error)]);
+        let (engine, store, identity, requests) = driver_fixture(turns);
         let mut driver = engine.into_embedded_rounds().unwrap();
         let selection = selected(&driver);
         let (_cancel, cancellation) = watch::channel(false);
@@ -1451,7 +1540,10 @@ async fn driver_interrupted_and_failed_reports_keep_original_cause_and_actual_bl
         let frontier = store.embedded_round_frontier(&identity).unwrap();
         assert_eq!(frontier.pending_head.as_ref(), assessment.head());
         assert!(frontier.settled_head.is_none());
-        assert_eq!(requests.lock().unwrap().len(), 1);
+        assert_eq!(
+            requests.lock().unwrap().len(),
+            if interrupted { 3 } else { 1 }
+        );
         let EmbeddedRoundReadiness::Waiting(EmbeddedRoundWait::RecoveryRequired {
             block: retained,
         }) = driver.next_round().unwrap()

@@ -3857,7 +3857,14 @@ mod tests {
         };
         capture_deterministic_request(&request, &path).unwrap();
         let record: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        assert_eq!(record["tools"], json!(request.tools));
+        assert_eq!(record["tool_choice"], "auto");
+        assert_eq!(
+            record["tools"],
+            json!([{
+                "type":"namespace", "name":"functions", "description":"Exomonad host tools",
+                "tools":request.tools
+            }])
+        );
         let _ = std::fs::remove_file(path);
         let directory = std::env::temp_dir();
         assert!(matches!(

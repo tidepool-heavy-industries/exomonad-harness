@@ -128,8 +128,10 @@ mod tests {
     impl Auth for ReplayAuth {
         fn admission(
             &self,
-        ) -> std::result::Result<harness::transport::NativeTransportAdmission, harness::transport::TransportError>
-        {
+        ) -> std::result::Result<
+            harness::transport::NativeTransportAdmission,
+            harness::transport::TransportError,
+        > {
             harness::transport::NativeTransportAdmission::chatgpt_plan(std::path::PathBuf::from(
                 "/offline/synthetic-credential",
             ))
@@ -1173,19 +1175,25 @@ mod tests {
             .unwrap()
             .head_request
             .unwrap();
-        let wait_request = inbox[0]
-            .delivered_request
-            .as_ref()
-            .expect("final envelope was attached");
+        let waits = store
+            .claims(&harness::model::CallId("wait-2".into()))
+            .unwrap();
+        assert_eq!(waits.len(), 1);
+        let wait_request = &waits[0].operation.request;
         assert_eq!(
             store.request(&root_head).unwrap().unwrap().parent.as_ref(),
             Some(wait_request),
-            "final root response branches from the wait/inbox request"
+            "final root response branches from the second wait"
         );
         assert_eq!(
             store.request(wait_request).unwrap().unwrap().branch,
             "/root",
-            "wait/inbox request belongs to root"
+            "second wait belongs to root"
+        );
+        assert_eq!(
+            inbox[0].delivered_request.as_ref(),
+            Some(&root_head),
+            "the durable envelope attaches at the next inference boundary"
         );
         assert_eq!(
             store.request(&child_head).unwrap().unwrap().branch,
@@ -1199,30 +1207,34 @@ mod tests {
             Some(&child_head),
             "child task is attached to its durable head once"
         );
-        let root_items = store.items(wait_request).unwrap();
-        let wait_output = root_items
+        let wait_items = store.items(wait_request).unwrap();
+        let wait_output = wait_items
             .iter()
-            .position(|item| {
-                item.0["type"] == "function_call_output" && item.0["call_id"] == "wait-2"
-            })
+            .find(|item| item.0["type"] == "function_call_output" && item.0["call_id"] == "wait-2")
             .expect("second wait call has a persisted output");
-        let durable_final = root_items
-            .iter()
-            .position(|item| {
-                item.0["role"] == "assistant"
-                    && item.0["content"][0]["text"]
-                        .as_str()
-                        .is_some_and(|text| text.starts_with("Message Type: FINAL_ANSWER\n"))
-            })
-            .expect("child final envelope attached to root request");
-        assert!(
-            wait_output < durable_final,
-            "wait status precedes inbox attachment"
-        );
         let resumed: Value =
-            serde_json::from_str(root_items[wait_output].0["output"].as_str().unwrap()).unwrap();
+            serde_json::from_str(wait_output.0["output"].as_str().unwrap()).unwrap();
         assert_eq!(resumed["resumed_by"]["agent"], "/root/child");
         let item = store.get_item(&inbox[0].item_hash).unwrap().unwrap();
+        assert_eq!(item.0["role"], "assistant");
+        assert!(store.items(&root_head).unwrap().contains(&item));
+        {
+            let observed = inputs.lock().unwrap();
+            let final_input = observed["/root"].last().unwrap();
+            let status = final_input
+                .iter()
+                .position(|input| input == wait_output)
+                .expect("root saw the persisted wait status");
+            let answer = final_input
+                .iter()
+                .position(|input| input == &item)
+                .expect("root saw the durable child answer");
+            assert!(status < answer, "wait status precedes inbox attachment");
+            assert_eq!(
+                final_input.iter().filter(|input| **input == item).count(),
+                1
+            );
+        }
         let text = item.0["content"][0]["text"].as_str().unwrap();
         assert!(text.starts_with("Message Type: FINAL_ANSWER\n"));
         assert!(text.ends_with("child-result"));

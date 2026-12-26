@@ -696,7 +696,7 @@ async fn embedded_restart_preserves_committed_model_for_retained_opaque_history(
                 &source,
                 None,
                 &[
-                    Item(json!({"type":"message","role":"user","content":"switch models"})),
+                    Item::user_text("switch models"),
                     Item(json!({"type":"custom_tool_call","call_id":"switch","name":"haskell_sync","input":"modifyContext"})),
                 ],
                 StoredUsage::default(),
@@ -805,6 +805,40 @@ async fn embedded_restart_preserves_committed_model_for_retained_opaque_history(
     );
     let (engine, inputs) = engine(store.clone(), &next, vec![Ok(final_turn())]);
     let (_cancel, cancel) = watch::channel(false);
+    let original_items = store.items(&opaque_head).unwrap();
+    // The settled head has no pending block. The first projection discovers
+    // incompatible legacy transport evidence and issues one for this attempt.
+    let error = engine
+        .run_recovering_embedded(
+            Some(opaque_head.clone()),
+            vec![],
+            cancel.clone(),
+            incoming(),
+        )
+        .await
+        .unwrap_err();
+    let EngineError::BlockedAction(refused) = &error else {
+        panic!("lost projection cause or recovery block: {error:?}");
+    };
+    assert!(
+        matches!(
+            refused.primary(),
+            EngineError::Store(StoreError::Context(crate::context::ContextError::Replay(
+                crate::context::ContextReplayRejection::IncompatibleTransport
+            )))
+        ),
+        "{error:?}"
+    );
+    assert_eq!(
+        refused.block().reason,
+        crate::embedding::InferenceBlockReason::ContinuityUnproven,
+    );
+    let frontier = store.embedded_round_frontier(&next).unwrap();
+    assert_eq!(frontier.settled_head.as_ref(), Some(&opaque_head));
+    assert_eq!(
+        frontier.pending_head.as_ref(),
+        Some(&refused.block().request)
+    );
     assert!(matches!(
         engine
             .run_recovering_embedded(
@@ -814,9 +848,9 @@ async fn embedded_restart_preserves_committed_model_for_retained_opaque_history(
                 incoming()
             )
             .await,
-        Err(EngineError::InferenceBlocked { .. })
+        Err(EngineError::InferenceBlocked { block }) if &block == refused.block()
     ));
-    let original_items = store.items(&opaque_head).unwrap();
+    assert!(inputs.lock().unwrap().is_empty());
     let migration = authorize_restart(
         &store,
         &next,

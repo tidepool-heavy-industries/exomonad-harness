@@ -721,10 +721,7 @@ mod tests {
             .bind_initial_embedded_binding(&target, None, &InputAuthority(target.clone()))
             .unwrap();
         let request = RequestId("inputs".into());
-        let item = Item(json!({"type":"message","role":"user","content":"equal submitted input"}));
-        store
-            .write_request(&request, None, "/root", &[item.clone()], Usage::default())
-            .unwrap();
+        let item = Item::user_text("equal submitted input");
         let first = store
             .admit_embedded_input(&target, "first", "operator", &item)
             .unwrap();
@@ -738,6 +735,16 @@ mod tests {
                 .unwrap(),
             first
         );
+        // The direct input publishes first, even with both equal envelopes queued.
+        store
+            .write_embedded_request(
+                &target,
+                &request,
+                None,
+                std::slice::from_ref(&item),
+                Usage::default(),
+            )
+            .unwrap();
         store
             .append_unread_envelopes(&target.actor, &request)
             .unwrap();

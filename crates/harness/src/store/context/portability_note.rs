@@ -553,11 +553,24 @@ mod tests {
     }
 
     #[test]
+    fn preserves_missing_and_malformed_function_arguments_as_refusal_evidence() {
+        for item in [
+            json!({"type":"function_call","call_id":"c","name":"f"}),
+            json!({"type":"function_call","call_id":"c","name":"f","arguments":"{"}),
+        ] {
+            let call = occurrence(item.clone(), 0);
+            assert_eq!(project_item(&call.item).unwrap(), (item, true));
+            assert!(render(&[call]).is_ok());
+        }
+    }
+
+    #[test]
     fn rejects_unknown_shapes_missing_tool_data_and_non_reasoning_ciphertext() {
         for item in [
             json!({"type":"image","url":"opaque"}),
             json!({"type":"message","role":"user","content":"hello","provider_secret":"x"}),
-            json!({"type":"function_call","call_id":"c","name":"f"}),
+            json!({"type":"function_call","call_id":"c","arguments":"{}"}),
+            json!({"type":"function_call","name":"f","arguments":"{}"}),
             json!({"type":"function_call_output","call_id":"c"}),
             json!({"type":"custom_tool_call","call_id":"c","name":"f","input":{}}),
             json!({"type":"message","role":"user","content":[{"type":"image","url":"x"}]}),

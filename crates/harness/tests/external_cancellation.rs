@@ -3,8 +3,9 @@ use harness::{
     item::ToolInput,
     model::{AgentPath, CallId, ConversationIdentity, OperationId, RequestId},
     provider::{
-        CallContext, CancellationAcknowledgment, CancellationOwner, CancellationWait,
-        ContextDisposition, JobHandle, Provider, ProviderCompletion, ProviderError, ToolFailure,
+        CallContext, CancellationAcknowledgment, CancellationCause, CancellationOwner,
+        CancellationWait, ContextDisposition, JobHandle, OutputFormat, Provider,
+        ProviderCompletion, ProviderError, ToolFailure,
     },
     turn::{JobOutput, JobScheduler},
 };
@@ -29,7 +30,12 @@ impl CancellationOwner for Supervised {
         CancellationWait::OwnerSettlement
     }
 
-    async fn cancel(&self, operation: &OperationId, _: &JobHandle) -> CancellationAcknowledgment {
+    async fn cancel(
+        &self,
+        operation: &OperationId,
+        _: &JobHandle,
+        _: CancellationCause,
+    ) -> CancellationAcknowledgment {
         self.observed.lock().await.push(operation.clone());
         self.entered.notify_one();
         let mut terminal = self.terminal.clone();
@@ -276,7 +282,12 @@ impl Drop for DropMark {
 }
 #[async_trait]
 impl CancellationOwner for External {
-    async fn cancel(&self, _: &OperationId, _: &JobHandle) -> CancellationAcknowledgment {
+    async fn cancel(
+        &self,
+        _: &OperationId,
+        _: &JobHandle,
+        _: CancellationCause,
+    ) -> CancellationAcknowledgment {
         self.cancel_calls.fetch_add(1, Ordering::SeqCst);
         self.cancel_entered.notify_one();
         let barrier = self.cancel_barrier.lock().await.take();
@@ -331,7 +342,12 @@ struct StoppedWithReceipt {
 
 #[async_trait]
 impl CancellationOwner for StoppedWithReceipt {
-    async fn cancel(&self, _: &OperationId, _: &JobHandle) -> CancellationAcknowledgment {
+    async fn cancel(
+        &self,
+        _: &OperationId,
+        _: &JobHandle,
+        _: CancellationCause,
+    ) -> CancellationAcknowledgment {
         CancellationAcknowledgment::StoppedWithReceipt(self.receipt.clone())
     }
 }
@@ -405,7 +421,12 @@ struct ReplyBeforeCancelAcknowledgment {
 
 #[async_trait]
 impl CancellationOwner for ReplyBeforeCancelAcknowledgment {
-    async fn cancel(&self, _: &OperationId, _: &JobHandle) -> CancellationAcknowledgment {
+    async fn cancel(
+        &self,
+        _: &OperationId,
+        _: &JobHandle,
+        _: CancellationCause,
+    ) -> CancellationAcknowledgment {
         self.cancel_entered.notify_one();
         self.release_ack.notified().await;
         CancellationAcknowledgment::StoppedWithReceipt(self.receipt.clone())
@@ -428,6 +449,8 @@ impl Provider for TypedCancelledProvider {
         self.0.started.notify_one();
         self.0.release_reply.notified().await;
         ProviderCompletion {
+            activation_terminal: None,
+            output_format: OutputFormat::LegacyOpaque,
             output: JobOutput::CancelledWithReceipt(self.0.receipt.clone()),
             // Even a misreported success flag cannot make a cancellation eligible.
             full_success: true,
@@ -536,7 +559,12 @@ struct CompletedDuringCancel {
 
 #[async_trait]
 impl CancellationOwner for CompletedDuringCancel {
-    async fn cancel(&self, _: &OperationId, _: &JobHandle) -> CancellationAcknowledgment {
+    async fn cancel(
+        &self,
+        _: &OperationId,
+        _: &JobHandle,
+        _: CancellationCause,
+    ) -> CancellationAcknowledgment {
         CancellationAcknowledgment::Completed(Ok(json!({"terminal": "success"})))
     }
 }

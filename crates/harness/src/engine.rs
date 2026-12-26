@@ -6077,9 +6077,7 @@ mod tests {
             Item(
                 json!({"type":"custom_tool_call","call_id":"reserved-finalize","name":"finalize","input":"{}"}),
             ),
-            Item(
-                json!({"type":"function_call","call_id":"bad-function","name":"echo","arguments":"{"}),
-            ),
+            Item(json!({"type":"function_call","call_id":"","name":"echo","arguments":"{}"})),
         ] {
             assert!(matches!(
                 engine
@@ -6190,10 +6188,17 @@ mod tests {
             },
         );
         let (_cancel_tx, cancel_rx) = watch::channel(false);
-        assert!(matches!(
-            engine.run(None, vec![], cancel_rx, empty_mailbox()).await,
-            Err(EngineError::InvalidFunctionCall)
-        ));
+        let error = engine
+            .run(None, vec![], cancel_rx, empty_mailbox())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                EngineError::Store(StoreError::ConflictingProviderItem { index: 0, .. })
+            ),
+            "{error:?}"
+        );
     }
 
     #[test]
@@ -6653,7 +6658,10 @@ mod tests {
             requests: requests.clone(),
             turns: Mutex::new(std::collections::VecDeque::new()),
         };
-        let tools = vec![json!({"type":"function","name":"distinctive"})];
+        let tools = vec![json!({
+            "type":"function", "name":"distinctive", "strict":true,
+            "parameters":{"type":"object","properties":{},"required":[],"additionalProperties":false}
+        })];
         let engine = Engine::<FakeAuth, BeforeRequestRecorder, _>::with_transport(
             replay,
             store.clone(),
@@ -6670,13 +6678,16 @@ mod tests {
                 agent: AgentPath("/root".into()),
             },
         );
-        let input = Item(json!({"type":"message","role":"user","content":"hello"}));
+        let input = Item::user_text("hello");
         let (_cancel_tx, cancel_rx) = watch::channel(false);
         let error = engine
             .run(None, vec![input], cancel_rx, empty_mailbox())
             .await
             .unwrap_err();
-        assert!(matches!(error, EngineError::Transport(_)));
+        assert!(
+            matches!(&error, EngineError::Transport(TransportError::Stream(reason)) if reason == "replay exhausted"),
+            "{error:?}"
+        );
 
         let request_id = {
             let sent = requests.lock().unwrap();
@@ -7204,7 +7215,7 @@ mod tests {
                 None,
                 &root.0,
                 &[
-                    Item(json!({"type":"message","role":"user","content":"old prefix"})),
+                    Item::user_text("old prefix"),
                     Item(json!({"type":"annotation","text":"strip me"})),
                     Item(json!({"type":"dropped_claim","call_id":"old-drop"})),
                 ],
@@ -7223,10 +7234,34 @@ mod tests {
                         "role":"developer",
                         "content":"compacted prefix"
                     })),
-                    Item(json!({"type":"annotation","text":"strip after compaction"})),
-                    Item(json!({"type":"dropped_claim","call_id":"compact-drop"})),
                     Item::configuration_update(Effort::High),
                 ],
+            )
+            .unwrap();
+        // Preserve the opaque control items at their issued positions so the
+        // Here snapshot has actual post-compaction metadata to filter.
+        store
+            .record_replay_turn_for_target(
+                &compacted_head,
+                &ResponsesRequest {
+                    input: store.items(&compacted_head).unwrap(),
+                    instructions: "parent".into(),
+                    tools: vec![].into(),
+                    tools_allowed: None,
+                    model: "test".into(),
+                    pinned_effort: Effort::High,
+                    session_id: "parent-session".into(),
+                    prompt_cache_comparison: None,
+                },
+                &turn(
+                    "here-prior",
+                    vec![
+                        Item(json!({"type":"annotation","text":"strip after compaction"})),
+                        Item(json!({"type":"dropped_claim","call_id":"compact-drop"})),
+                    ],
+                ),
+                crate::transport::ResponsesRoute::ChatGptPlan,
+                crate::transport::ResponsesProtocol::Standard,
             )
             .unwrap();
         store
@@ -7313,11 +7348,7 @@ mod tests {
             parent_engine
                 .run(
                     Some(compacted_head),
-                    vec![Item(json!({
-                        "type":"message",
-                        "role":"user",
-                        "content":"active request"
-                    }))],
+                    vec![Item::user_text("active request")],
                     parent_cancel_rx,
                     empty_mailbox(),
                 )
@@ -9107,9 +9138,7 @@ mod tests {
             "name":"edit_context",
             "input":"{}"
         }));
-        let mut items = vec![Item(
-            json!({"type":"message","role":"user","content":"continue"}),
-        )];
+        let mut items = vec![Item::user_text("continue")];
         items.extend((0..12).map(|index| {
             Item(json!({
                 "type":"message",
@@ -9153,10 +9182,7 @@ mod tests {
             "encrypted_content":"opaque-model-b"
         }));
         store
-            .append_items(&selected, std::slice::from_ref(&opaque))
-            .unwrap();
-        store
-            .record_replay_turn(
+            .record_replay_turn_for_target(
                 &selected,
                 &ResponsesRequest {
                     input: vec![],
@@ -9173,6 +9199,8 @@ mod tests {
                     items: vec![opaque],
                     usage: Usage::default(),
                 },
+                crate::transport::ResponsesRoute::ChatGptPlan,
+                crate::transport::ResponsesProtocol::Standard,
             )
             .unwrap();
         selected
@@ -9269,15 +9297,25 @@ mod tests {
                 .expect("boundary event");
             let payload: serde_json::Value = serde_json::from_str(&event.payload).unwrap();
             if strategy == CompactionStrategy::Server {
-                assert_eq!(payload["evidence"]["model"], sent[1].model);
+                let issuer: RequestId =
+                    serde_json::from_value(payload["exact"]["provider_request"].clone()).unwrap();
+                assert_eq!(payload["exact"]["selected"], json!([[1, 0]]));
                 assert_eq!(
-                    payload["evidence"]["raw_response"]
-                        .as_array()
-                        .unwrap()
-                        .len(),
-                    1
+                    store.provider_request_purpose(&issuer).unwrap(),
+                    Some(crate::store::ProviderRequestPurpose::ServerCompaction)
                 );
-                assert_eq!(payload["evidence"]["origins"].as_array().unwrap().len(), 1);
+                let issued = store.replay_turns(&issuer).unwrap();
+                let [record] = issued.as_slice() else {
+                    panic!("one server compaction response")
+                };
+                assert_eq!(record.request, issuer);
+                assert_eq!(record.model_request.model, sent[1].model);
+                assert_eq!(record.model_response.response_id, "server-compact");
+                assert_eq!(record.model_response.items.len(), 1);
+                assert_eq!(
+                    record.model_response.items[0].0["encrypted_content"],
+                    "opaque"
+                );
                 assert!(
                     store
                         .events(event.request.as_ref())
@@ -9291,6 +9329,7 @@ mod tests {
                         })
                 );
             } else {
+                assert!(payload.get("exact").is_none());
                 assert!(payload.get("evidence").is_none());
             }
             assert!(sent[0].input.iter().any(|item| {
@@ -9379,8 +9418,14 @@ mod tests {
             .await
             .unwrap();
         let sent = requests.lock().unwrap();
-        assert_eq!(sent.len(), 3);
+        assert_eq!(sent.len(), 4);
         assert!(sent[2].input.iter().any(|item| item == &call));
+        let is_late_output = |item: &&Item| {
+            item.0["type"] == "function_call_output" && item.0["call_id"] == "carried-slow"
+        };
+        assert_eq!(sent[2].input.iter().filter(is_late_output).count(), 0);
+        assert_eq!(sent[3].input.iter().filter(is_late_output).count(), 1);
+        assert_eq!(completion.turn.response_id, "final");
         assert!(completion.transcript.iter().any(|item| {
             item.0["type"] == "function_call_output" && item.0["call_id"] == "carried-slow"
         }));
@@ -10188,21 +10233,23 @@ mod tests {
 
     #[tokio::test]
     async fn malformed_function_call_returns_typed_engine_error() {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let store = Arc::new(Store::memory().unwrap());
+        let invocation = Item(json!({
+            "type":"function_call","call_id":"bad","name":"echo","arguments":"["
+        }));
         let replay = Replay {
-            requests: Arc::new(Mutex::new(Vec::new())),
-            turns: Mutex::new(
-                [turn(
-                    "malformed",
-                    vec![Item(json!({
-                        "type":"function_call","call_id":"bad","name":"echo","arguments":"["
-                    }))],
-                )]
-                .into(),
-            ),
+            requests: requests.clone(),
+            turns: Mutex::new([
+                turn("malformed", vec![invocation.clone()]),
+                turn("recovered", vec![Item(json!({
+                    "type":"message","role":"assistant","phase":"final_answer","content":"recovered"
+                }))]),
+            ].into()),
         };
         let engine = Engine::<FakeAuth, Echo, _>::with_transport(
             replay,
-            Arc::new(Store::memory().unwrap()),
+            store.clone(),
             Arc::new(JobScheduler::new(1).unwrap()),
             Arc::new(Echo),
             EngineConfig {
@@ -10215,17 +10262,37 @@ mod tests {
             },
         );
         let (_cancel_tx, cancel_rx) = watch::channel(false);
-        assert!(matches!(
-            engine
-                .run(
-                    None,
-                    vec![Item::user_text("go")],
-                    cancel_rx,
-                    empty_mailbox(),
-                )
-                .await,
-            Err(EngineError::InvalidFunctionCall)
-        ));
+        let completion = engine
+            .run(
+                None,
+                vec![Item::user_text("go")],
+                cancel_rx,
+                empty_mailbox(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(completion.turn.response_id, "recovered");
+        let claims = store.claims(&CallId("bad".into())).unwrap();
+        let [claim] = claims.as_slice() else {
+            panic!("one owned malformed call: {claims:?}")
+        };
+        assert_eq!(claim.state, crate::store::ClaimState::Settled);
+        let retained = store
+            .replay_tool_output_operation(&claim.operation)
+            .unwrap()
+            .unwrap();
+        let crate::store::TerminalOutcome::Failure(failure) = &retained.terminal else {
+            panic!(
+                "expected a recoverable argument failure: {:?}",
+                retained.terminal
+            );
+        };
+        let reason = crate::item::FunctionArgumentError::InvalidJson;
+        assert_eq!(failure.message(), format!("tool failed: {reason}"));
+        let sent = requests.lock().unwrap();
+        assert_eq!(sent.len(), 2);
+        let input = &sent[1].input;
+        assert_eq!(&input[input.len() - 2..], &[invocation, retained.item]);
     }
 
     struct PendingProvider;
@@ -10387,7 +10454,7 @@ mod tests {
                 "type":"function_call","call_id":"before-malformed","name":"pending","arguments":"{}"
             }));
             let malformed = Item(json!({
-                "type":"function_call","call_id":"malformed-later","name":"pending","arguments":"["
+                "type":"function_call","call_id":"malformed-later","name":"","arguments":"{}"
             }));
             sink.send({
                     let event = crate::transport::sse::ResponseAssembly::default().accept(
@@ -10564,17 +10631,27 @@ mod tests {
             },
         );
         let (_cancel_tx, cancel_rx) = watch::channel(false);
-        assert!(matches!(
-            engine
-                .run(
-                    None,
-                    vec![Item::user_text("go")],
-                    cancel_rx,
-                    empty_mailbox(),
-                )
-                .await,
-            Err(EngineError::InvalidFunctionCall)
-        ));
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            engine.run(
+                None,
+                vec![Item::user_text("go")],
+                cancel_rx,
+                empty_mailbox(),
+            ),
+        )
+        .await
+        .expect("a malformed call must cancel the already-running job");
+        assert!(
+            matches!(result, Err(EngineError::InvalidFunctionCall)),
+            "{result:?}"
+        );
+        assert!(
+            store
+                .claims(&CallId("malformed-later".into()))
+                .unwrap()
+                .is_empty()
+        );
         let call = CallId("before-malformed".into());
         assert_eq!(
             scheduler

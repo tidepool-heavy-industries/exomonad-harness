@@ -797,8 +797,10 @@ mod tests {
     impl Auth for OfflineAuth {
         fn admission(
             &self,
-        ) -> std::result::Result<harness::transport::NativeTransportAdmission, harness::transport::TransportError>
-        {
+        ) -> std::result::Result<
+            harness::transport::NativeTransportAdmission,
+            harness::transport::TransportError,
+        > {
             harness::transport::NativeTransportAdmission::chatgpt_plan(std::path::PathBuf::from(
                 "/offline/synthetic-credential",
             ))
@@ -811,7 +813,7 @@ mod tests {
     struct SequenceTransport {
         calls: AtomicUsize,
         inputs: Arc<Mutex<Vec<Vec<Item>>>>,
-        third_request: Arc<Notify>,
+        observed_b: Arc<Notify>,
     }
 
     #[async_trait]
@@ -847,7 +849,12 @@ mod tests {
                     "type":"function_call","call_id":"call-B","name":"echo","arguments":"{}","async":true
                 }))],
                 _ => {
-                    self.third_request.notify_one();
+                    // B can settle before or after the first final response.
+                    if request.input.iter().any(|item| {
+                        item.0["type"] == "function_call_output" && item.0["call_id"] == "call-B"
+                    }) {
+                        self.observed_b.notify_one();
+                    }
                     vec![Item(json!({
                         "type":"message","role":"assistant","phase":"final_answer",
                         "content":[{"type":"output_text","text":"complete"}]
@@ -899,7 +906,7 @@ mod tests {
     #[tokio::test]
     async fn wave18_async_demo_engine_sequence() {
         let inputs = Arc::new(Mutex::new(Vec::new()));
-        let third_request = Arc::new(Notify::new());
+        let observed_b = Arc::new(Notify::new());
         let scheduler = Arc::new(JobScheduler::new(2).unwrap());
         let jobs = ToolJobs::default();
         let store = Arc::new(Store::memory().unwrap());
@@ -907,7 +914,7 @@ mod tests {
             SequenceTransport {
                 calls: AtomicUsize::new(0),
                 inputs: inputs.clone(),
-                third_request: third_request.clone(),
+                observed_b: observed_b.clone(),
             },
             store.clone(),
             scheduler,
@@ -940,15 +947,15 @@ mod tests {
                 .await
         });
         tokio::select! {
-            _ = third_request.notified() => {},
-            result = &mut run => panic!("Engine ended before third request: {result:?}"),
-            _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => panic!("Engine did not issue third request"),
+            _ = observed_b.notified() => {},
+            result = &mut run => panic!("Engine ended before observing B: {result:?}"),
+            _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => panic!("Engine did not deliver B while A remained pending"),
         }
         {
             let observed = inputs.lock().unwrap_or_else(|e| e.into_inner());
             assert!(
-                observed.len() >= 3,
-                "expected A, B, and continuation requests"
+                (3..=4).contains(&observed.len()),
+                "expected A, B, and a continuation with at most one intervening final response"
             );
             for (index, request_input) in observed.iter().enumerate().skip(1) {
                 assert!(
@@ -964,18 +971,19 @@ mod tests {
                     "request {index} fabricated A output: {request_input:#?}"
                 );
             }
-            let latest = observed.last().expect("third request input");
+            let latest = observed.last().expect("request containing B's output");
             assert!(
                 latest.iter().any(|item| {
                     item.0["type"] == "function_call_output"
                         && item.0["call_id"] == "call-B"
                         && item.0["output"] == "\"B output\""
                 }),
-                "third Engine input: {latest:#?}"
+                "request containing B's output: {latest:#?}"
             );
             assert!(
-                latest
+                observed
                     .iter()
+                    .flatten()
                     .filter(|item| {
                         item.0["type"] == "function_call_output" && item.0["call_id"] == "call-B"
                     })

@@ -1108,8 +1108,15 @@ fn canonical_authorship_reads_raw_owner_role_and_type_without_selector_inference
             ContextTextAuthor::Tool
         );
     }
+    for item in [
+        json!({"type":"reasoning"}),
+        json!({"type":"reasoning","role":"assistant"}),
+        json!({"type":"reasoning","role":"user"}),
+    ] {
+        assert_eq!(canonical_author(&Item(item)), ContextTextAuthor::Assistant);
+    }
     assert_eq!(
-        canonical_author(&Item(json!({"type":"reasoning","role":"assistant"}))),
+        canonical_author(&Item(json!({"type":"unknown","role":"assistant"}))),
         ContextTextAuthor::Unknown
     );
 }

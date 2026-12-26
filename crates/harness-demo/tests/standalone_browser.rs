@@ -430,6 +430,15 @@ async fn await_job_state(
     .expect("ToolJobRecord did not reach requested state")
 }
 
+fn advertised_host_tools(request: &Value) -> &[Value] {
+    assert_eq!(request["tool_choice"], "auto");
+    let namespaces = request["tools"].as_array().expect("host tool namespace");
+    assert_eq!(namespaces.len(), 1);
+    assert_eq!(namespaces[0]["type"], "namespace");
+    assert_eq!(namespaces[0]["name"], "functions");
+    namespaces[0]["tools"].as_array().expect("host definitions")
+}
+
 fn output_count(items: &[Value], call_id: &str) -> usize {
     items
         .iter()
@@ -761,8 +770,33 @@ async fn standalone_missing_assets_and_clean_and_process_loss_reopen() {
                 .is_ok_and(|input| input.contains("child standalone"))
         })
         .expect("captured child Engine request");
-    assert_eq!(echo_request["tools"], child_request["tools"]);
-    assert_eq!(inject_request["tools"], echo_request["tools"]);
+    // The issued requests retain the full manifest. ChatGPT receives only
+    // the selected definitions, with both tool fields omitted for an empty set.
+    let turns = recorded_model_turns(&db);
+    let manifest = |body: &Value| {
+        &turns
+            .iter()
+            .find(|turn| request_body(&turn.model_request).unwrap() == *body)
+            .expect("capture must match an issued request")
+            .model_request
+            .tools
+    };
+    let full = manifest(echo_request);
+    assert_eq!(manifest(child_request), full);
+    assert_eq!(manifest(inject_request), full);
+    let sleep = full
+        .iter()
+        .find(|tool| tool["name"] == "sleep" && tool["type"] == "function")
+        .expect("issued manifest must include sleep");
+    assert!(
+        full.len() > 1,
+        "the allowlist must exclude other host tools"
+    );
+    for request in [echo_request, inject_request] {
+        assert_eq!(advertised_host_tools(request), std::slice::from_ref(sleep));
+    }
+    assert!(child_request.get("tools").is_none());
+    assert!(child_request.get("tool_choice").is_none());
     let injected_input = inject_request["input"].as_array().unwrap();
     assert_eq!(
         injected_input.last().unwrap(),
@@ -780,26 +814,6 @@ async fn standalone_missing_assets_and_clean_and_process_loss_reopen() {
             .unwrap()
             .contains("echo inject-context")
     );
-    assert_eq!(
-        inject_request["tool_choice"],
-        json!({"type":"allowed_tools","mode":"auto","tools":[{"type":"function","name":"sleep"}]})
-    );
-    let tool_names: Vec<&str> = echo_request["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|tool| tool["name"].as_str().unwrap())
-        .collect();
-    assert!(
-        tool_names.contains(&"sleep"),
-        "full definitions must include sleep"
-    );
-    assert_eq!(
-        echo_request["tool_choice"],
-        json!({"type":"allowed_tools","mode":"auto","tools":[{"type":"function","name":"sleep"}]})
-    );
-    assert_eq!(child_request["tool_choice"], "none");
-
     // `async start` alone drives the controlled two-request scenario. Do not
     // submit another command to make B; inspect the records emitted by start.
     // B is automatically emitted by async start's same Engine::run scenario on
@@ -951,9 +965,7 @@ async fn standalone_missing_assets_and_clean_and_process_loss_reopen() {
         .expect("actual async start transport request");
     for name in ["gate", "echo"] {
         assert!(
-            initial_capture["tools"]
-                .as_array()
-                .unwrap()
+            advertised_host_tools(&initial_capture)
                 .iter()
                 .any(|tool| tool["name"] == name && tool["async"] == true),
             "actual request must advertise {name} with async:true: {initial_capture:#?}"
