@@ -177,14 +177,19 @@ pub(crate) fn retained_history(
     head: &RequestId,
     boundaries: bool,
 ) -> Result<Vec<Occurrence>> {
-    // An empty existing request is valid; an absent lineage root is not.
-    branch(c, head)?;
-    query_occurrences(c, "WITH RECURSIVE lineage(id,parent_id,depth) AS (
-        SELECT id,parent_id,0 FROM requests WHERE id=?1
-        UNION ALL SELECT r.id,r.parent_id,l.depth+1 FROM requests r JOIN lineage l ON r.id=l.parent_id
-        WHERE ?2=0 OR NOT EXISTS(SELECT 1 FROM session_state s WHERE s.session_id='harness:compaction:'||l.id)
+    // Carry the requested ID across each parent edge, including dangling
+    // edges. An empty request contributes no item. A missing request leaves
+    // a row with a null position so the decoder can report its exact ID.
+    query_occurrences(c, "WITH RECURSIVE lineage(id,depth) AS (
+        SELECT ?1,0
+        UNION ALL SELECT r.parent_id,l.depth+1 FROM requests r JOIN lineage l ON r.id=l.id
+        WHERE r.parent_id IS NOT NULL AND (?2=0 OR NOT EXISTS(
+            SELECT 1 FROM session_state s WHERE s.session_id='harness:compaction:'||l.id))
     ) SELECT l.id,ri.position,ri.item_hash,i.json,COALESCE(ri.source_request,ri.request_id),COALESCE(ri.source_position,ri.position),ri.context_sources,ri.context_note,ri.context_overlays,ri.output_operation
-    FROM lineage l JOIN request_items ri ON ri.request_id=l.id JOIN items i ON i.hash=ri.item_hash ORDER BY l.depth DESC,ri.position", params![head.0, boundaries])
+    FROM lineage l LEFT JOIN requests r ON r.id=l.id
+    LEFT JOIN request_items ri ON ri.request_id=r.id LEFT JOIN items i ON i.hash=ri.item_hash
+    WHERE r.id IS NULL OR ri.position IS NOT NULL
+    ORDER BY l.depth DESC,ri.position", params![head.0, boundaries])
 }
 
 /// Provider order is issued independently of arrival order. Interleaved terminal
@@ -280,60 +285,43 @@ pub(super) fn query_occurrences(
     bindings: impl rusqlite::Params,
 ) -> Result<Vec<Occurrence>> {
     let mut query = c.prepare(sql)?;
-    let rows = query.query_map(bindings, |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, i64>(1)?,
-            r.get::<_, String>(2)?,
-            r.get::<_, String>(3)?,
-            r.get::<_, String>(4)?,
-            r.get::<_, i64>(5)?,
-            r.get::<_, Option<String>>(6)?,
-            r.get::<_, bool>(7)?,
-            r.get::<_, Option<String>>(8)?,
-            r.get::<_, Option<String>>(9)?,
-        ))
-    })?;
-    rows.map(|row| {
-        let (
-            request,
-            position,
-            hash,
-            raw,
-            origin_request,
-            origin_position,
-            sources,
-            note,
-            overlays,
-            output_operation,
-        ) = row?;
-        let occurrence = Occurrence {
-            request: RequestId(request),
-            position,
-            hash: ItemHash(hash.clone()),
-            item: serde_json::from_str(&raw)?,
-            output_operation: output_operation
-                .map(|raw| serde_json::from_str(&raw))
-                .transpose()?,
-            origin: Origin {
-                request: RequestId(origin_request),
-                position: origin_position,
-                hash: ItemHash(hash),
-            },
-            sources: sources
-                .map(|s| serde_json::from_str(&s))
-                .transpose()?
-                .unwrap_or_default(),
-            note,
-            overlays: overlays
-                .map(|raw| serde_json::from_str(&raw))
-                .transpose()?
-                .unwrap_or_default(),
-        };
-        super::output_publication::validate_occurrence(&occurrence)?;
-        Ok(occurrence)
-    })
-    .collect()
+    query
+        .query_and_then(bindings, |row| -> Result<Occurrence> {
+            let request = row.get::<_, String>(0)?;
+            let Some(position) = row.get::<_, Option<i64>>(1)? else {
+                return Err(StoreError::MissingRequest(request));
+            };
+            let hash = ItemHash(row.get(2)?);
+            let occurrence = Occurrence {
+                request: RequestId(request),
+                position,
+                hash: hash.clone(),
+                item: serde_json::from_str(&row.get::<_, String>(3)?)?,
+                origin: Origin {
+                    request: RequestId(row.get(4)?),
+                    position: row.get(5)?,
+                    hash,
+                },
+                sources: row
+                    .get::<_, Option<String>>(6)?
+                    .map(|s| serde_json::from_str(&s))
+                    .transpose()?
+                    .unwrap_or_default(),
+                note: row.get(7)?,
+                overlays: row
+                    .get::<_, Option<String>>(8)?
+                    .map(|raw| serde_json::from_str(&raw))
+                    .transpose()?
+                    .unwrap_or_default(),
+                output_operation: row
+                    .get::<_, Option<String>>(9)?
+                    .map(|raw| serde_json::from_str(&raw))
+                    .transpose()?,
+            };
+            super::output_publication::validate_occurrence(&occurrence)?;
+            Ok(occurrence)
+        })?
+        .collect()
 }
 
 /// Attribution is a request projection; canonical retained bytes and origin

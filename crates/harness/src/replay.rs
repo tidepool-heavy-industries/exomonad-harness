@@ -394,6 +394,71 @@ impl ReplayProvider {
         Ok(evidence)
     }
 
+    /// Only next_turn can establish a request correspondence. Keep the
+    /// recorded operation and citations intact, translating just the owners
+    /// that the receiving Store must resolve in its local sealed prefix.
+    fn localize_context(
+        &self,
+        original: &OperationId,
+        snapshot: &crate::context::ContextSnapshot,
+        evidence: &mut crate::context::ContextCommitEvidence,
+    ) -> Result<(), ProviderError> {
+        let Some(origins) = &mut evidence.prefix_origins else {
+            // Legacy receipts have no origin claims to translate.
+            return Ok(());
+        };
+        let invalid = || ProviderError::Tool("replay context has no exact local owner".into());
+        let mut requests = HashMap::new();
+        for (local, matched) in lock(&self.progress.local_requests).iter() {
+            if requests
+                .insert(matched.original.clone(), local.clone())
+                .is_some()
+            {
+                return Err(invalid());
+            }
+        }
+        if requests.get(&original.request) != Some(&snapshot.operation.request)
+            || origins.len() != evidence.prefix.len()
+        {
+            return Err(invalid());
+        }
+        let mut local = HashMap::new();
+        for occurrence in &snapshot.prefix {
+            if local.insert(&occurrence.origin, occurrence).is_some() {
+                return Err(invalid());
+            }
+        }
+        let mut note_head = None;
+        for (position, (origin, (item, _, note, _))) in
+            origins.iter_mut().zip(&evidence.prefix).enumerate()
+        {
+            if let Some(request) = requests.get(&origin.request) {
+                origin.request.clone_from(request);
+                let owner = local.remove(&*origin).ok_or_else(invalid)?;
+                if owner.item != *item || owner.note != *note {
+                    return Err(invalid());
+                }
+            } else {
+                // A new note is issued by the edit itself, before the next
+                // model request. Store assigns it a fresh local origin.
+                if !note || origin.position != position as i64 || local.contains_key(&*origin) {
+                    return Err(invalid());
+                }
+                if note_head.is_none() {
+                    note_head = self
+                        .store
+                        .context_receipt(original)
+                        .map_err(|error| ProviderError::Tool(error.to_string().into()))?
+                        .map(|receipt| receipt.head);
+                }
+                if note_head.as_ref() != Some(&origin.request) {
+                    return Err(invalid());
+                }
+            }
+        }
+        Ok(())
+    }
+
     // Visibility belongs to the sealed output occurrence at its issued position.
     fn output_cut(
         &self,
@@ -950,17 +1015,26 @@ impl Provider for ReplayProvider {
         let completion = async {
             let local = aligned_operation(&context)?;
             let (original, output) = self.recorded_job_output(name, &input, local)?;
-            let evidence = self.context_evidence(&original, &output)?.ok_or_else(|| {
+            let mut evidence = self.context_evidence(&original, &output)?.ok_or_else(|| {
                 ProviderError::Tool("recorded context completion has no sealed evidence".into())
             })?;
-            if context.context.is_none()
-                || self.operation_scheduling(name, local, self.tool_scheduling(name))?
-                    != crate::provider::ToolScheduling::BeforeNextInference
+            let snapshot = context
+                .context
+                .as_ref()
+                .filter(|snapshot| &snapshot.operation == local)
+                .ok_or_else(|| {
+                    ProviderError::Tool(
+                        "recorded context completion requires the local snapshot".into(),
+                    )
+                })?;
+            if self.operation_scheduling(name, local, self.tool_scheduling(name))?
+                != crate::provider::ToolScheduling::BeforeNextInference
             {
                 return Err(ProviderError::Tool(
                     "recorded context completion requires a synchronous local snapshot".into(),
                 ));
             }
+            self.localize_context(&original, snapshot, &mut evidence)?;
             let retained = self.ready_output(name, &input, local).await?;
             let JobOutput::Completed(Ok(value)) = retained.output() else {
                 return Err(ProviderError::Tool(

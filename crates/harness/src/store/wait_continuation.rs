@@ -96,10 +96,10 @@ impl Store {
             .map(|occurrence| &occurrence.item)
             .take_while(|item| item.0["type"] == "message")
             .collect::<Vec<_>>();
-        if following.is_empty() {
-            return Ok(None);
-        }
         let Some(next) = next else {
+            if following.is_empty() {
+                return Ok(None);
+            }
             return Err(StoreError::InvalidWaitContinuation {
                 operation: local.clone(),
             });
@@ -169,21 +169,19 @@ impl Store {
         if issued_messages.is_empty() {
             return Ok(None);
         }
-        if following.len() < issued_messages.len()
-            || following
-                .iter()
-                .zip(&issued_messages)
-                .any(|(history, issued)| *history != *issued)
-        {
+        // Ephemeral wakes share the wait request. Durable inbox rows are
+        // published at the next inference boundary, after the wait has settled.
+        let matches = if position + 1 == history.len() {
+            self.matches_wait_inbox(original, next, &issued_messages)?
+        } else {
+            following.starts_with(&issued_messages)
+        };
+        if !matches {
             return Err(StoreError::InvalidWaitContinuation {
                 operation: local.clone(),
             });
         }
-        let items = following
-            .into_iter()
-            .take(issued_messages.len())
-            .cloned()
-            .collect::<Vec<_>>();
+        let items = issued_messages.into_iter().cloned().collect::<Vec<_>>();
         let output_hash = hash(&recorded.item)?;
         let mut issued_cut = vec![output_hash.clone()];
         issued_cut.extend(items.iter().map(hash).collect::<Result<Vec<_>>>()?);
@@ -194,6 +192,52 @@ impl Store {
             issued_cut,
             items,
         }))
+    }
+
+    /// A matching message body alone cannot transfer a successor's content.
+    /// Require the direct successor's original, ordered envelope publications
+    /// at the exact prefix positions, before its recorded model response.
+    fn matches_wait_inbox(
+        &self,
+        original: &OperationId,
+        next: &RecordedReplayTurn,
+        messages: &[&Item],
+    ) -> Result<bool> {
+        let c = self.lock()?;
+        let mut query = c.prepare(
+            "SELECT ri.position, ri.item_hash, e.id
+             FROM requests r JOIN request_items ri ON ri.request_id=r.id
+             JOIN events p ON p.request_id=r.id AND p.kind='chat_message'
+                AND json_extract(p.payload,'$.position')=ri.position
+                AND json_extract(p.payload,'$.hash')=ri.item_hash
+             JOIN envelopes e ON e.id=json_extract(p.payload,'$.envelopeId')
+                AND e.recipient=r.branch AND e.delivered_request=r.id AND e.item_hash=ri.item_hash
+             WHERE r.id=?1 AND r.parent_id=?2 AND p.id<?3 AND ri.position<?4
+                AND ri.source_request IS NULL AND ri.source_position IS NULL
+                AND ri.context_note=0 AND ri.context_overlays IS NULL
+             ORDER BY ri.position",
+        )?;
+        let mut rows = query.query(rusqlite::params![
+            next.request.0,
+            original.request.0,
+            next.replay_event,
+            messages.len()
+        ])?;
+        let mut previous = 0;
+        for (position, item) in messages.iter().enumerate() {
+            let Some(row) = rows.next()? else {
+                return Ok(false);
+            };
+            let envelope = row.get::<_, i64>(2)?;
+            if row.get::<_, usize>(0)? != position
+                || row.get::<_, String>(1)? != hash(item)?.0
+                || envelope <= previous
+            {
+                return Ok(false);
+            }
+            previous = envelope;
+        }
+        Ok(rows.next()?.is_none())
     }
 }
 
@@ -208,8 +252,14 @@ mod tests {
     };
     use serde_json::json;
 
+    enum Wake {
+        Absent,
+        Inline,
+        Inbox,
+    }
+
     fn fixture(
-        include_message: bool,
+        wake: Wake,
     ) -> (
         Store,
         OperationId,
@@ -239,14 +289,29 @@ mod tests {
         store
             .write_job_output(&original, ToolKind::Function, &terminal)
             .unwrap();
-        let message = Item(json!({"type":"message","role":"user","content":"recorded wake"}));
+        let message = Item::user_text("recorded wake");
         let mut input = vec![invocation, output.clone()];
         store
             .append_operation_output(&original, &source, &source)
             .unwrap();
-        if include_message {
-            store.append_items(&source, &[message.clone()]).unwrap();
-            input.push(message.clone());
+        match wake {
+            Wake::Absent => {}
+            Wake::Inline => {
+                store
+                    .append_items(&source, std::slice::from_ref(&message))
+                    .unwrap();
+                input.push(message.clone());
+            }
+            Wake::Inbox => {
+                store
+                    .add_envelope("/operator", "/root", "AtBoundary", &message, None)
+                    .unwrap();
+                input.extend(
+                    store
+                        .append_unread_envelopes(&crate::model::AgentPath("/root".into()), &next)
+                        .unwrap(),
+                );
+            }
         }
         let request = ResponsesRequest {
             input,
@@ -259,14 +324,14 @@ mod tests {
             prompt_cache_comparison: None,
         };
         let occurrences = store
-            .history_occurrences(&source)
+            .history_occurrences(&next)
             .unwrap()
             .into_iter()
             .map(Some)
             .collect::<Vec<_>>();
         let issued = store
             .seal_replay_request_with_occurrences(
-                &source,
+                &next,
                 &request,
                 &vec![None; request.input.len()],
                 None,
@@ -289,8 +354,36 @@ mod tests {
     }
 
     #[test]
+    fn durable_wait_requires_the_issued_successor_envelope_publication() {
+        for corruption in [
+            "UPDATE envelopes SET delivered_request=NULL WHERE delivered_request=?1",
+            "UPDATE events SET payload=json_set(payload,'$.envelopeId',NULL)
+             WHERE request_id=?1 AND kind='chat_message'",
+        ] {
+            let (store, local, original, next, output, message) = fixture(Wake::Inbox);
+            let witness = store
+                .replay_wait_continuation(&local, &original, Some(&next))
+                .unwrap()
+                .unwrap();
+            assert_eq!(witness.into_items(&local, &output).unwrap(), vec![message]);
+            assert_eq!(
+                store
+                    .lock()
+                    .unwrap()
+                    .execute(corruption, [&next.request.0])
+                    .unwrap(),
+                1
+            );
+            assert!(matches!(
+                store.replay_wait_continuation(&local, &original, Some(&next)),
+                Err(StoreError::InvalidWaitContinuation { .. })
+            ));
+        }
+    }
+
+    #[test]
     fn immutable_issued_cut_excludes_later_history_messages() {
-        let (store, local, original, next, output, message) = fixture(true);
+        let (store, local, original, next, output, message) = fixture(Wake::Inline);
         let late = Item(json!({"type":"message","role":"user","content":"late mutation"}));
         store.append_items(&original.request, &[late]).unwrap();
         let witness = store
@@ -302,7 +395,7 @@ mod tests {
 
     #[test]
     fn late_message_cannot_enlarge_an_empty_issued_continuation() {
-        let (store, local, original, next, _, message) = fixture(false);
+        let (store, local, original, next, _, message) = fixture(Wake::Absent);
         store.append_items(&original.request, &[message]).unwrap();
         assert!(
             store
@@ -314,7 +407,7 @@ mod tests {
 
     #[test]
     fn wait_continuation_stops_at_first_non_message() {
-        let (store, local, original, next, output, message) = fixture(true);
+        let (store, local, original, next, output, message) = fixture(Wake::Inline);
         let late = Item(json!({"type":"message","role":"user","content":"after parallel output"}));
         store
             .append_items(
@@ -334,7 +427,7 @@ mod tests {
 
     #[test]
     fn edited_next_request_cannot_issue_continuation_authority() {
-        let (store, local, original, mut next, _, _) = fixture(true);
+        let (store, local, original, mut next, _, _) = fixture(Wake::Inline);
         next.model_request.input.push(Item(
             json!({"type":"message","role":"user","content":"forged cut"}),
         ));
@@ -346,7 +439,7 @@ mod tests {
 
     #[test]
     fn wait_continuation_refuses_duplicate_output_or_missing_cut() {
-        let (store, local, original, next, _, _) = fixture(true);
+        let (store, local, original, next, _, _) = fixture(Wake::Inline);
         assert!(
             store
                 .replay_wait_continuation(&local, &original, None)
@@ -365,7 +458,7 @@ mod tests {
 
     #[test]
     fn wait_continuation_is_bound_to_local_operation_and_exact_output() {
-        let (store, local, original, next, output, _) = fixture(true);
+        let (store, local, original, next, output, _) = fixture(Wake::Inline);
         let witness = store
             .replay_wait_continuation(&local, &original, Some(&next))
             .unwrap()
@@ -381,7 +474,7 @@ mod tests {
     }
     #[test]
     fn issued_wait_cut_keeps_original_owner_after_equal_late_output() {
-        let (store, local, original, next, output, message) = fixture(true);
+        let (store, local, original, next, output, message) = fixture(Wake::Inline);
         store.append_items(&next.request, &[Item(json!({"type":"function_call","name":"wait_agent","call_id":original.call.0,"arguments":"{}"}))]).unwrap();
         let other = store.claim(&original.call, &next.request).unwrap();
         store
@@ -411,7 +504,7 @@ mod tests {
     }
     #[test]
     fn historical_issued_cut_is_readable_but_cannot_issue_wait_authority() {
-        let (store, local, original, next, _, _) = fixture(true);
+        let (store, local, original, next, _, _) = fixture(Wake::Inline);
         let event = next.replay_event.unwrap();
         let mut value: serde_json::Value =
             serde_json::from_str(&store.events(Some(&next.request)).unwrap()[0].payload).unwrap();
@@ -440,7 +533,7 @@ mod tests {
 
     #[test]
     fn edited_ownership_cannot_borrow_an_authentic_issued_input() {
-        let (store, local, original, mut next, _, _) = fixture(true);
+        let (store, local, original, mut next, _, _) = fixture(Wake::Inline);
         next.issued_outputs.as_mut().unwrap()[1]
             .as_mut()
             .unwrap()
@@ -454,7 +547,7 @@ mod tests {
     #[test]
     fn wait_publication_is_atomic_owned_and_retryable() {
         for crossed in [true, false] {
-            let (store, local, original, next, output, message) = fixture(true);
+            let (store, local, original, next, output, message) = fixture(Wake::Inline);
             let invocation = store.items(&original.request).unwrap().remove(0);
             store
                 .append_items(&local.request, &[invocation.clone()])

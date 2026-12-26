@@ -2,7 +2,7 @@ use super::ReplayProvider;
 use crate::test_support::ReplayTransport;
 use crate::{
     context::{ContextBlock, ContextCommit, ContextDraft, ContextRole},
-    engine::{Engine, EngineConfig},
+    engine::{Engine, EngineConfig, ResponsesTransport},
     item::{Item, ToolInput},
     mailbox::Envelope,
     model::{AgentPath, CallId, Effort, OperationId, RequestId},
@@ -21,7 +21,10 @@ struct Offline;
 impl Auth for Offline {
     fn admission(
         &self,
-    ) -> std::result::Result<crate::transport::NativeTransportAdmission, crate::transport::TransportError> {
+    ) -> std::result::Result<
+        crate::transport::NativeTransportAdmission,
+        crate::transport::TransportError,
+    > {
         crate::transport::NativeTransportAdmission::chatgpt_plan(std::path::PathBuf::from(
             "/offline/synthetic-credential",
         ))
@@ -129,9 +132,7 @@ fn incoming() -> tokio::sync::mpsc::UnboundedReceiver<Envelope> {
 }
 
 fn input() -> Vec<Item> {
-    vec![Item(
-        json!({"type":"message","role":"user","content":"original context"}),
-    )]
+    vec![Item::user_text("original context")]
 }
 
 struct Recording {
@@ -311,6 +312,81 @@ async fn sealed_context_replay_restores_edited_prefix_model_and_original_operati
         .unwrap()
         .unwrap();
     assert_eq!(evidence.original_operation(), &recording.original);
+    let origins = evidence.prefix_origins.unwrap();
+    assert_eq!(origins.len(), 2);
+    for (position, origin) in origins.iter().enumerate() {
+        assert_eq!(origin.request, local.request);
+        assert_eq!(origin.position, position as i64);
+    }
+}
+
+#[tokio::test]
+async fn sealed_context_replay_requires_unique_matched_requests_and_exact_local_occurrences() {
+    let recording = record(true).await;
+    let source = Arc::new(Store::open(&recording.path).unwrap());
+    let replay = ReplayProvider::new(source.clone(), &recording.root).unwrap();
+    let evidence = source
+        .context_commit_evidence(&recording.original)
+        .unwrap()
+        .unwrap();
+    let local = Store::memory().unwrap();
+    let head = RequestId("local".into());
+    let request = replay.turns[0].model_request.clone();
+    local.create_request(&head, None, "/root").unwrap();
+    local.append_items(&head, &input()).unwrap();
+    local.set_effort(&head, request.pinned_effort).unwrap();
+    let occurrences = local
+        .history_occurrences(&head)
+        .unwrap()
+        .into_iter()
+        .map(Some)
+        .collect::<Vec<_>>();
+    let prepared = local
+        .prepare_provider_request(
+            &head,
+            &head,
+            request,
+            &occurrences,
+            None,
+            replay.prepare_submission().unwrap(),
+            crate::store::ProviderRequestPurpose::Inference,
+        )
+        .unwrap();
+    let turn = replay.next_turn(prepared).unwrap();
+    local.append_items(&head, &turn.items).unwrap();
+    let operation = local.claim(&recording.original.call, &head).unwrap();
+    let snapshot = local.begin_context(&operation, &head).unwrap();
+    let translate =
+        |snapshot| replay.localize_context(&recording.original, snapshot, &mut evidence.clone());
+    translate(&snapshot).unwrap();
+    // Preserve the exact same item bytes while changing its owner or position.
+    let mut wrong = snapshot.clone();
+    wrong.prefix[0].origin.request = RequestId("unmatched".into());
+    assert!(translate(&wrong).is_err());
+    let mut wrong = snapshot.clone();
+    wrong.prefix[0].origin.position += 1;
+    assert!(translate(&wrong).is_err());
+    let mut wrong = snapshot.clone();
+    wrong.prefix[0].item = Item::user_text("other bytes");
+    assert!(translate(&wrong).is_err());
+    let mut wrong = snapshot.clone();
+    wrong.prefix.push(snapshot.prefix[0].clone());
+    assert!(translate(&wrong).is_err());
+    let mut unknown = evidence.clone();
+    unknown.prefix_origins.as_mut().unwrap()[0].request = RequestId("unknown".into());
+    assert!(
+        replay
+            .localize_context(&recording.original, &snapshot, &mut unknown)
+            .is_err()
+    );
+    super::lock(&replay.progress.local_requests).insert(
+        RequestId("alias".into()),
+        super::LocalReplayRequest {
+            original: recording.original.request.clone(),
+            committed: Default::default(),
+        },
+    );
+    assert!(translate(&snapshot).is_err());
 }
 
 #[tokio::test]
@@ -349,9 +425,15 @@ async fn sealed_context_replay_restores_note_attribution_and_reuses_its_sources(
             .any(|(_, _, item)| item.0["content"] == "retained edited context")
     );
 
-    let children = destination.children_of(&receipt.head).unwrap();
-    assert_eq!(children.len(), 1);
-    let head = &children[0].id;
+    // The frozen release snapshot is also a child of the edited head.
+    // Continue through the single subsequent inference on this branch.
+    let turns = destination.replay_turns(&receipt.head).unwrap();
+    assert_eq!(turns.len(), 1);
+    let head = &turns[0].request;
+    assert_eq!(
+        destination.request(head).unwrap().unwrap().parent,
+        Some(receipt.head.clone())
+    );
     destination.append_items(head, &[Item(json!({"type":"function_call","call_id":"second-edit","name":"context_edit","arguments":"{}"}))]).unwrap();
     let next = destination
         .claim(&CallId("second-edit".into()), head)
