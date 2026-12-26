@@ -1,10 +1,13 @@
+import hashlib
 import json
 import os
 from pathlib import Path
+import runpy
 import shutil
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 SCRIPT = Path(__file__).with_name('buck-focused-test')
@@ -71,6 +74,41 @@ fi
         evidence_path = next((Path(line.removeprefix(marker)) for line in result.stderr.splitlines()
                               if line.startswith(marker)), None)
         return result, evidence_path
+
+    def test_snapshot_uses_one_opened_executable_when_buck_replaces_the_path(self):
+        original = self.executable.read_bytes()
+        snapshot = self.root / 'snapshot'
+        copy = shutil.copyfileobj
+
+        def replace_during_copy(source, target):
+            self.executable.unlink()
+            self.executable.write_bytes(b'new build')
+            self.executable.chmod(0o600)
+            copy(source, target)
+
+        take_snapshot = runpy.run_path(str(SCRIPT))['snapshot_executable']
+        with patch.object(shutil, 'copyfileobj', replace_during_copy):
+            digest = take_snapshot(self.executable, snapshot)
+        self.assertEqual(snapshot.read_bytes(), original)
+        self.assertEqual(snapshot.stat().st_mode & 0o777, 0o755)
+        self.assertEqual(digest, hashlib.sha256(original).hexdigest())
+
+    def test_mixed_selection_compares_the_discovered_ignored_count(self):
+        ignored = 'selected_case_live: test\n'
+        args = dict(BUCK2=str(self.buck), LISTING=self.env['LISTING'] + ignored,
+                    IGNORED_LIST=ignored)
+        result, path = self.invoke(**args, RESULT=self.env['RESULT'].replace('0 ignored', '1 ignored'))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        evidence = json.loads(path.read_text())
+        self.assertEqual(evidence['ignored_count'], 1)
+        self.assertEqual(evidence['executed_count'], 1)
+        self.assertEqual(evidence['ignored'], ['selected_case_live'])
+        for reported in [0, 2]:
+            with self.subTest(reported=reported):
+                result, _ = self.invoke(**args, RESULT=self.env['RESULT'].replace(
+                    '0 ignored', f'{reported} ignored'))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('executed count differs', result.stderr)
 
     def test_explicit_override_runs_and_retains_complete_evidence(self):
         (self.root / 'dirty').write_text('working change')

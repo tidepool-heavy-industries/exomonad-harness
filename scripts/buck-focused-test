@@ -23,6 +23,16 @@ TEST_RESULT = re.compile(
 )
 
 
+def snapshot_executable(original: Path, executable: Path) -> str:
+    # A subsequent build can replace the output path during the copy. Keep
+    # the bytes and the permission bits tied to the same opened artifact.
+    with original.open("rb") as source, executable.open("xb") as snapshot:
+        shutil.copyfileobj(source, snapshot)
+        os.fchmod(snapshot.fileno(), os.fstat(source.fileno()).st_mode & 0o777)
+    with executable.open("rb") as snapshot:
+        return hashlib.file_digest(snapshot, "sha256").hexdigest()
+
+
 def test_names(output: str) -> set[str]:
     return {
         match.group(1)
@@ -187,8 +197,7 @@ def run(argv: Sequence[str]) -> int:
 
     original = outputs[0].resolve()
     executable = evidence / original.name
-    shutil.copy2(original, executable)
-    digest = hashlib.sha256(executable.read_bytes()).hexdigest()
+    digest = snapshot_executable(original, executable)
     env = os.environ.copy()
     env["CARGO_MANIFEST_DIR"] = str(package)
     selection = [str(executable), args.filter]
@@ -220,6 +229,7 @@ def run(argv: Sequence[str]) -> int:
         return finish(ignored_list.returncode)
     matched = test_names(listed.stdout)
     ignored = test_names(ignored_list.stdout)
+    expected_ignored = len(ignored & matched)
     names = matched - ignored
     record.update(matched=sorted(matched), ignored=sorted(ignored & matched),
                   runnable=sorted(names), selected_count=len(names), matched_count=len(matched),
@@ -257,7 +267,7 @@ def run(argv: Sequence[str]) -> int:
         print("focused test rejected: missing or multiple libtest summaries", file=sys.stderr)
         return finish(1)
     passed, failed, ignored, _, _ = map(int, summaries[0].groups())
-    if passed != len(names) or failed or ignored:
+    if passed != len(names) or failed or ignored != expected_ignored:
         print("focused test rejected: executed count differs from runnable selection", file=sys.stderr)
         return finish(1)
     return finish(0)
