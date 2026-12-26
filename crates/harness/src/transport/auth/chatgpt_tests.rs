@@ -777,3 +777,43 @@ fn concurrent_account_commands_publish_in_commit_order_and_replay_current_author
     })
     .unwrap();
 }
+
+#[tokio::test]
+#[ignore = "uses the default subscription and refreshes its credentials if needed"]
+async fn live_subscription_model_catalog() {
+    let path = ChatGptPlanAuth::default_path().expect("default account path");
+    let token = tokio::task::spawn_blocking(move || credentials(&path, &OfficialService))
+        .await
+        .expect("credential task")
+        .expect("subscription refresh");
+    let response = crate::transport::client::http_client()
+        .unwrap()
+        .get("https://api.openai.com/v1/models")
+        .bearer_auth(token)
+        .send()
+        .await
+        .expect("catalog request");
+    assert!(
+        response.status().is_success(),
+        "catalog status {}",
+        response.status()
+    );
+    let catalog: serde_json::Value =
+        serde_json::from_slice(&response.bytes().await.unwrap()).expect("model catalog");
+    let mut visible = 0;
+    for model in catalog["models"].as_array().expect("models") {
+        if model["visibility"] != "list" {
+            continue;
+        }
+        let slug = model["slug"].as_str().expect("model name");
+        if slug.starts_with("gpt-")
+            && slug
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ".-_".contains(ch))
+        {
+            eprintln!("available model {slug}");
+            visible += 1;
+        }
+    }
+    assert!(visible > 0, "no listed GPT models");
+}
