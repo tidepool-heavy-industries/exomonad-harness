@@ -4756,9 +4756,8 @@ impl<A: Auth, P: Provider + 'static, C: ResponsesTransport> Engine<A, P, C> {
         if self.compaction_strategy == CompactionStrategy::PlainText {
             let store = self.store.clone();
             let request = source.clone();
-            let attempted =
-                blocking(move || store.last_text_compaction_attempt_bytes(&request)).await?;
-            if attempted.is_some_and(|previous| {
+            let retry_bytes = blocking(move || store.text_compaction_retry_bytes(&request)).await?;
+            if retry_bytes.is_some_and(|previous| {
                 serde_json::to_vec(history)
                     .expect("Item serialization is infallible")
                     .len()

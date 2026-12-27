@@ -1376,9 +1376,9 @@ impl Provider for CompactionSteps {
         );
         let mut calls = self.calls.lock().unwrap();
         calls.push(snapshot.operation);
-        // The second source really grows enough to cross the compactor's
-        // repeated-attempt growth gate; token counts alone cannot force it.
-        let repeat = if calls.len() == 1 { 1_000 } else { 12_000 };
+        // Both steps cross the token threshold. A successful handoff resets
+        // retry backoff even when the second source is smaller.
+        let repeat = if calls.len() == 1 { 2_000 } else { 1_000 };
         ProviderCompletion::unedited(Ok(Value::String("step evidence ".repeat(repeat))))
     }
 }

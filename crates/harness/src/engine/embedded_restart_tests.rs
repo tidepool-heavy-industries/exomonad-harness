@@ -421,6 +421,67 @@ async fn tool_free_compaction_skips_missing_and_below_threshold_input() {
 }
 
 #[tokio::test]
+async fn tool_free_compaction_resets_growth_after_a_successful_handoff() {
+    let path = path();
+    let first = Item::user_text("earlier context ".repeat(4000));
+    let next = Item::user_text("new discussion");
+    let mut summary = tool_free_turn("first-summary", None);
+    summary.items[0].0["content"][0]["text"] = json!("retained history ".repeat(1000));
+    {
+        let store = Arc::new(Store::open(&path).unwrap());
+        store.bind_embedded_actor(&identity(), None).unwrap();
+        tool_free_round(
+            &store,
+            "first",
+            &first,
+            vec![Ok(tool_free_turn("first-answer", Some(50)))],
+        )
+        .await;
+        let (head, second) = tool_free_round(
+            &store,
+            "second",
+            &next,
+            vec![Ok(summary), Ok(tool_free_turn("second-answer", Some(50)))],
+        )
+        .await;
+        assert!(store.is_compaction_boundary(&head).unwrap());
+        assert_eq!(second.len(), 2);
+        assert!(!second[1].input.contains(&first));
+        assert!(second[1].input.contains(&next));
+    }
+
+    // Reported usage reaches the threshold with little growth since handoff.
+    // Neither the old source nor the new window requires a 25% increase.
+    let store = Arc::new(Store::open(&path).unwrap());
+    let fresh = Item::user_text("continue");
+    let (head, third) = tool_free_round(
+        &store,
+        "third",
+        &fresh,
+        vec![Ok(tool_free_turn("second-summary", None)), Ok(final_turn())],
+    )
+    .await;
+    assert_eq!(third.len(), 2);
+    assert!(third[0].input.contains(&next));
+    assert!(!third[0].input.contains(&fresh));
+    assert!(third[1].input.contains(&fresh));
+    let attempts: Vec<_> = store
+        .events(None)
+        .unwrap()
+        .into_iter()
+        .filter(|event| event.kind == "compaction_attempt")
+        .map(|event| serde_json::from_str::<serde_json::Value>(&event.payload).unwrap())
+        .collect();
+    assert_eq!(attempts.len(), 2);
+    let new_window = attempts[0]["window_bytes"].as_u64().unwrap();
+    let next_source = attempts[1]["source_bytes"].as_u64().unwrap();
+    assert!(next_source < new_window + new_window / 4);
+    assert!(store.is_compaction_boundary(&head).unwrap());
+    drop(store);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[tokio::test]
 async fn tool_free_compaction_retries_only_after_history_grows_across_reopen() {
     for outcome in ["failed", "no_progress"] {
         let path = path();

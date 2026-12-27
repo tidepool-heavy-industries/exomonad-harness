@@ -33,12 +33,10 @@ impl Store {
         })
     }
 
-    /// Attempts are recorded against their source. Follow parent edges even
-    /// across an applied handoff, never into a sibling branch or a fork parent.
-    pub(crate) fn last_text_compaction_attempt_bytes(
-        &self,
-        head: &RequestId,
-    ) -> Result<Option<usize>> {
+    /// Retry backoff belongs to the current history. The successor's compaction
+    /// event is atomic with the handoff. Its parent (the discarded source) and
+    /// older failures cannot suppress compaction of the new window.
+    pub(crate) fn text_compaction_retry_bytes(&self, head: &RequestId) -> Result<Option<usize>> {
         let connection = self.lock()?;
         connection
             .query_row(
@@ -47,9 +45,12 @@ impl Store {
                  UNION
                  SELECT p.id,p.parent_id,p.branch FROM requests p
                  JOIN lineage l ON p.id=l.parent_id AND p.branch=l.branch
+                 WHERE NOT EXISTS (SELECT 1 FROM events
+                                   WHERE request_id=l.id AND kind='compaction')
              )
              SELECT json_extract(payload,'$.source_bytes') FROM events
              WHERE kind='compaction_attempt' AND request_id IN (SELECT id FROM lineage)
+               AND json_extract(payload,'$.outcome') IN ('failed','no_progress')
              ORDER BY id DESC LIMIT 1",
                 [&head.0],
                 |row| row.get(0),
