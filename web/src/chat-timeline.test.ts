@@ -64,6 +64,16 @@ describe('timeline projection evidence', () => {
     expect(streamed[0]!.key).toBe(joined[0]!.key)
     expect(joined[0]!.key).toBe(evicted[0]!.key)
   })
+  it('places committed previews from a partial first request before its retained successor', () => {
+    const partial = message(40, 'partial', { type: 'message', role: 'assistant', content: 'Visible end of the first request' })
+    const separate = message(41, 'separate', { type: 'message', role: 'assistant', content: 'Unrelated publication' })
+    const latest = message(42, 'latest', { type: 'message', role: 'assistant', content: 'Newest retained reply' })
+    const committed = { ...live, requestId: 'partial', streaming: false, committedHash: hash }
+    const incomplete = { ...live, requestId: 'partial', itemId: 'incomplete' }
+    const requests = new Map([['latest', { parentId: 'bridge' }], ['bridge', { parentId: 'partial' }]])
+    const rows = projectTimeline(origin, [partial, separate, latest], [committed, incomplete], modelOrigin, requests).rows
+    expect(rows.map(row => row.kind === 'live' ? row.live[0] : row.entry)).toEqual([partial, separate, committed, latest, incomplete])
+  })
   it('does not consume a preview for raw IDs without exact provider occurrence evidence', () => {
     for (const role of ['user', 'assistant']) {
       const unissued = message(1, 'request', { type: 'message', id: 'provider-item', role, content: 'unissued same ID' })

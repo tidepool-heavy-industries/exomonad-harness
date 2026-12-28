@@ -85,19 +85,37 @@ export function boundEntries(entries: readonly UnifiedEntry[], keep: 'oldest' | 
 
 type RequestLinks = ReadonlyMap<string, { parentId?: string | null }>
 
-/** Follow request links past every retained occurrence on the oldest row's lineage. */
-function ancestorsOutsidePage(entries: readonly UnifiedEntry[], requests?: RequestLinks): ReadonlySet<string> {
-  const older = new Set<string>()
-  if (!requests) return older
-  const retained = new Set(entries.flatMap(entry => entry.kind === 'message' || entry.kind === 'oversized' ? [entry.requestId] : []))
-  const seen = new Set<string>()
-  for (let request: string | null | undefined = retained.values().next().value; request; request = requests.get(request)?.parentId) {
-    if (seen.has(request)) return new Set()
-    seen.add(request)
-    if (retained.has(request)) older.clear()
-    else older.add(request)
+/** Map requests to the first row their committed previews can precede. */
+function previewAnchors(entries: readonly UnifiedEntry[], requests?: RequestLinks): ReadonlyMap<string, number> {
+  const anchors = new Map<string, number>()
+  if (!requests) return anchors
+  const retained = new Map<string, number>()
+  for (const [index, entry] of entries.entries()) {
+    if ((entry.kind === 'message' || entry.kind === 'oversized') && !retained.has(entry.requestId)) retained.set(entry.requestId, index)
   }
-  return older
+  const first = retained.keys().next().value
+  const seen = new Set<string>()
+  for (let request: string | null | undefined = first; request; request = requests.get(request)?.parentId) {
+    if (seen.has(request)) return new Map()
+    seen.add(request)
+    if (retained.has(request)) anchors.clear()
+    else anchors.set(request, 0)
+  }
+  if (!first) return anchors
+  // The page may begin partway through a request. Its unmatched preview can
+  // precede a retained successor only when parent links prove the ordering.
+  const explored = new Set<string>()
+  for (const [request, index] of retained) {
+    if (request === first) continue
+    for (let parent: string | null | undefined = requests.get(request)?.parentId; parent && !explored.has(parent); parent = requests.get(parent)?.parentId) {
+      if (parent === first) {
+        anchors.set(first, index)
+        return anchors
+      }
+      explored.add(parent)
+    }
+  }
+  return anchors
 }
 
 /** Presentation joins only issuer evidence and exact provider item identity. */
@@ -155,16 +173,20 @@ export function projectTimeline(origin: ActorOutputOrigin, entries: readonly Uni
     if (result) return result
     return { kind: 'entry', key, entry }
   })
-  const olderRequests = ancestorsOutsidePage(entries, pagedRequests)
-  const olderPreviews: TimelineRow[] = []
+  const anchors = previewAnchors(entries, pagedRequests)
+  const previewsBefore = new Map<number, TimelineRow[]>()
   for (const [key, output] of groups) {
     if (consumed.has(key)) continue
     const row: TimelineRow = { kind: 'live', key, live: output.sort((a, b) => compareDecimal(a.version, b.version) || outputKey(a).localeCompare(outputKey(b))) }
-    // Completed previews outside the page still represent older work. Unplaced
-    // and in-flight previews remain visible at the tail until history can join them.
-    const older = olderRequests.has(output[0]!.requestId) && output.every(item => item.committedHash && !item.streaming)
-    if (older) olderPreviews.push(row)
-    else rows.push(row)
+    const before = anchors.get(output[0]!.requestId)
+    if (before === undefined || output.some(item => !item.committedHash || item.streaming)) {
+      rows.push(row)
+    } else {
+      const previews = previewsBefore.get(before)
+      if (previews) previews.push(row)
+      else previewsBefore.set(before, [row])
+    }
   }
-  return { rows: [...olderPreviews, ...rows], previewKeys: new Set(groups.keys()) }
+  const ordered = previewsBefore.size ? rows.flatMap((row, index) => [...(previewsBefore.get(index) ?? []), row]) : rows
+  return { rows: ordered, previewKeys: new Set(groups.keys()) }
 }
