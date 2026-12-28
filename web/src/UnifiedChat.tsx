@@ -123,12 +123,8 @@ function UnifiedChatView({ viewportRef, contentRef, viewportKey, origin, request
       <span role="status">{openForms.length} {openForms.length === 1 ? 'response' : 'responses'} needed <small>in loaded history{!ready ? ' · reconnect to respond' : ''}</small></span>
       <button type="button" onClick={jumpToForm}>{openForms.length === 1 ? 'Jump to form' : 'Jump to next form'}</button>
     </nav>}
-    {(reading || newActivity) && <div className="chat-follow-controls">
-      <button type="button" className="new-activity" onClick={returnToLatest}>{newActivity ? 'New activity ↓' : 'Jump to latest ↓'}</button>
-    </div>}
     <h2 className="visually-hidden">Conversation</h2>
     <div className="conversation-history-actions">
-      <button type="button" disabled={!ready} onClick={returnToLatest}>Latest messages</button>
       <button type="button" disabled={!ready} onClick={refresh}>Refresh conversation</button>
     </div>
     {!ready && <p role="status">Host unavailable; retained conversation entries remain visible.</p>}
@@ -143,6 +139,9 @@ function UnifiedChatView({ viewportRef, contentRef, viewportKey, origin, request
       <button type="button" onClick={returnToLatest}>Return to latest messages</button>
     </div>}
     {page && !entries.length && !scopedOutput.length && !page.legacyHistory && !issue && <p>No conversation entries have been retained yet.</p>}
+    {(reading || newActivity) && <div className="chat-follow-controls">
+      <button type="button" className="new-activity" onClick={returnToLatest}>{newActivity ? 'New activity ↓' : 'Jump to latest ↓'}</button>
+    </div>}
   </section>
 }
 

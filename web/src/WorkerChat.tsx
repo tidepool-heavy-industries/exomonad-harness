@@ -75,16 +75,25 @@ export function WorkerNavigation({ data, route, navigate, root, children }: {
   const rootKey = root && actorIdentityKey(root)
   const resolved = resolveSelection(data, route.selection)
   const title = resolved.actor ? workerTitle(resolved.actor, rootKey) : identity?.actor ?? 'Choose a worker'
-  const titlePath = identity && title !== identity.actor ? ` · ${identity.actor}` : ''
 
-  const { workers, names } = useMemo(() => {
+  const { workers, names, titles } = useMemo(() => {
     const workers = [...(data.actors ?? [])].sort((a, b) =>
       Number(!['running', 'waiting'].includes(a.lifecycle)) - Number(!['running', 'waiting'].includes(b.lifecycle))
       || a.name.localeCompare(b.name) || a.incarnation.localeCompare(b.incarnation))
     const names = new Map<string, number>()
-    for (const actor of workers) names.set(actor.name, (names.get(actor.name) ?? 0) + 1)
-    return { workers, names }
-  }, [data.actors])
+    const titles = new Map<string, number>()
+    for (const actor of workers) {
+      names.set(actor.name, (names.get(actor.name) ?? 0) + 1)
+      const label = workerTitle(actor, rootKey)
+      titles.set(label, (titles.get(label) ?? 0) + 1)
+    }
+    return { workers, names, titles }
+  }, [data.actors, rootKey])
+  const repeatedPath = identity && (names.get(identity.actor) ?? 0) > 1
+  const titlePath = identity && title !== identity.actor ? ` · ${identity.actor}` : ''
+  const suffix = repeatedPath ? ` · ${identity.incarnation}` : ''
+  const recipient = title + titlePath + suffix
+  const ambiguous = repeatedPath || (titles.get(title) ?? 0) > 1
   const shown = useMemo(() => {
     if (!workersOpen) return
     const term = search.trim().toLowerCase()
@@ -157,13 +166,13 @@ export function WorkerNavigation({ data, route, navigate, root, children }: {
     }
   }}>
     <button ref={workerSwitcher} className="worker-switcher" type="button"
-      title={identity?.actor} aria-expanded={workersOpen} aria-controls={pickerId}
+      title={recipient} aria-expanded={workersOpen} aria-controls={pickerId}
       onClick={event => {
         focusSearch.current = event.detail === 0 || !window.matchMedia?.('(pointer: coarse)').matches
         setWorkersOpen(open => !open)
       }}
-      aria-label={`Worker: ${title}${titlePath}`}>
-      <span>{title}</span>
+      aria-label={`Worker: ${recipient}`}>
+      <span>{ambiguous ? recipient : title}</span>
       <svg aria-hidden="true" width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5">
         <path d="m4 6 4 4 4-4" />
       </svg>

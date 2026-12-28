@@ -119,11 +119,6 @@ export function useConversationViewport(key: string, viewportRef?: RefObject<HTM
       if (section.current?.style.getPropertyValue('--chat-attention-height') !== margin) {
         section.current?.style.setProperty('--chat-attention-height', margin)
       }
-      const jumpHeight = section.current?.querySelector('.new-activity')?.getBoundingClientRect().height ?? 0
-      const jumpMargin = `${jumpHeight}px`
-      if (section.current?.style.getPropertyValue('--chat-jump-height') !== jumpMargin) {
-        section.current?.style.setProperty('--chat-jump-height', jumpMargin)
-      }
       const tail = Array.from(transcript!.querySelectorAll<HTMLElement>('[data-conversation-row]')).at(-1)?.dataset.conversationRow
       const selected = hasChatSelection(transcript!)
       if (tail && outgoing.current && outgoing.current.tail !== tail && (!pinned.current || selected)) setNewActivity(true)

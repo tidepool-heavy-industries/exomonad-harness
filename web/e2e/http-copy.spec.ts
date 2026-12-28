@@ -15,10 +15,10 @@ test('HTTP chat copies exact source with keyboard and preserves selection and dr
   const browser = await chromium.launch({ executablePath: chromium.executablePath(), args: ['--host-resolver-rules=MAP harness-http.test 127.0.0.1', '--no-proxy-server'] })
   try {
     const page = await browser.newPage()
-    await page.goto('http://harness-http.test:4387/')
+    await page.goto('http://harness-http.test:4387/tree')
     await expect(page.getByRole('heading', { name: 'Tree', exact: true })).toBeVisible()
     await chooseWorker(page)
-    await page.getByLabel('Tool activity group', { exact: true }).locator(':scope > summary').click()
+    await expect(page.getByRole('region', { name: 'haskell tool call' })).toBeVisible()
     expect(await page.evaluate(() => ({ secure: window.isSecureContext, clipboard: typeof navigator.clipboard }))).toEqual({ secure: false, clipboard: 'undefined' })
     const composer = page.getByRole('textbox', { name: /^Message / })
     await composer.fill('Keep this draft')

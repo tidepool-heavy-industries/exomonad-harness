@@ -15,18 +15,36 @@ export async function observations(request: APIRequestContext) {
 }
 export async function openFixture(page: Page, request: APIRequestContext, config = {}) {
   await control(request, 'reset', config)
-  await page.goto('/')
+  await page.goto('/tree')
   await expect(page.getByRole('heading', { name: 'Tree', exact: true })).toBeVisible()
 }
 export async function view(page: Page, name: string) {
-  await page.getByRole('navigation', { name: 'Views' }).getByRole('link', { name, exact: true }).click()
-  await expect(page.getByRole('heading', { name, exact: true })).toBeVisible()
+  const heading = page.getByRole('heading', { name, exact: true })
+  if (name === 'Chat' && await heading.isVisible()) return
+  const views = page.getByRole('navigation', { name: 'Views' })
+  const link = views.getByRole('link', { name, exact: true })
+  if (!await link.isVisible() && name !== 'Chat') {
+    const menu = views.getByRole('button', { name: 'Workspace views' })
+    if (await menu.isVisible()) await menu.click()
+  }
+  await link.click()
+  await expect(heading).toBeVisible()
+}
+export async function openWorkers(page: Page) {
+  const switcher = page.getByRole('button', { name: /^Worker:/ })
+  await expect(switcher).toBeVisible()
+  if (await switcher.getAttribute('aria-expanded') !== 'true') await switcher.click()
+  await expect(page.getByRole('searchbox', { name: 'Find worker' })).toBeVisible()
+}
+export async function switchWorker(page: Page, path: string) {
+  await openWorkers(page)
+  const workers = page.getByRole('complementary', { name: 'Workers' })
+  await workers.getByRole('link').and(workers.locator(`a[href*="/chat${path}?"]`)).click()
+  await expect(page.getByRole('textbox', { name: `Message ${path}`, exact: true })).toBeVisible()
 }
 export async function chooseWorker(page: Page) {
   await view(page, 'Chat')
-  const switcher = page.getByRole('button', { name: /^Worker:/ })
-  if (await switcher.isVisible() && await switcher.getAttribute('aria-expanded') !== 'true') await switcher.click()
-  await page.getByRole('complementary', { name: 'Workers' }).getByRole('link', { name: target.actor, exact: true }).click()
+  await switchWorker(page, target.actor)
   await expect(page.getByRole('textbox', { name: /^Message / })).toBeEnabled()
 }
 export async function noOverflow(page: Page) {

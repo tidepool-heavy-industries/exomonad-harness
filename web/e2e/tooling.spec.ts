@@ -6,8 +6,12 @@ import { resolve } from 'node:path'
 test('production assets use the isolated authenticated wire fixture', async ({ page, request }) => {
   await request.post('/__fixture/reset', { data: {} })
   await page.goto('/')
-  await expect(page.getByRole('heading', { name: 'Tree', exact: true })).toBeVisible()
-  await expect(page.getByRole('region', { name: 'Worker hierarchy' })).toContainText('/root/worker')
+  await expect(page.getByRole('textbox', { name: 'Message /root', exact: true })).toBeEnabled()
+  await expect(page.getByRole('searchbox', { name: 'Find worker' })).not.toBeVisible()
+  const target = new URL(page.url())
+  expect(target.pathname).toBe('/chat/root')
+  expect(target.searchParams.get('run')).toBe('run-browser-fixture')
+  expect(target.searchParams.get('incarnation')).toBe('incarnation-0')
   await expect.poll(async () => (await (await request.get('/__fixture/observations')).json()).connections).toBeGreaterThan(0)
 })
 

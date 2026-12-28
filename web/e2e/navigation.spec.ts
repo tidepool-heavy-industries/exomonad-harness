@@ -1,6 +1,6 @@
 import { test, expect } from '@playwright/test'
 import { snapshot, target } from './fixtures.mjs'
-import { openFixture, view, observations } from './support'
+import { openWorkers, openFixture, view, observations } from './support'
 
 test('linked actor views filter one context; global activity and native message filters remain explicit',async({page,request})=>{
   const data=snapshot()
@@ -29,6 +29,7 @@ test('linked actor views filter one context; global activity and native message 
   await page.reload()
   await expect(inbox.getByRole('listitem')).toHaveCount(1)
   await view(page,'Chat')
+  await openWorkers(page)
   await expect(page.getByRole('complementary',{name:'Workers'}).getByRole('link',{name:target.actor,exact:true})).toHaveAttribute('aria-current','page')
   expect((await observations(request)).commands).toHaveLength(0)
 })
@@ -59,7 +60,27 @@ test('workflow actor with no model conversation has an exact inspection and cont
   await view(page,'Timeline')
   await expect(page.getByText('request-root-0',{exact:false})).toHaveCount(0)
   await view(page,'Chat')
+  await openWorkers(page)
   await expect(page.getByRole('complementary',{name:'Workers'}).getByRole('link',{name:identity.actor,exact:true})).toHaveAttribute('aria-current','page')
   await expect(page.getByRole('textbox', { name: /^Message / })).toBeEnabled()
   expect((await observations(request)).commands).toHaveLength(0)
+})
+
+test('searching a shared worker label keeps the chosen recipient and draft exact', async ({ page, request }) => {
+  const data = snapshot(3)
+  const actors = data.actors.map(actor => actor.parent ? { ...actor, displayLabel: 'Cartographer' } : actor)
+  await openFixture(page, request, { snapshot: { ...data, actors } })
+  await view(page, 'Chat')
+  await openWorkers(page)
+  const picker = page.getByRole('complementary', { name: 'Workers' })
+  await picker.getByRole('searchbox').fill('cartographer')
+  await expect(picker.getByRole('link')).toHaveCount(2)
+  const recipient = actors[2].identity
+  await picker.getByRole('link').filter({ hasText: recipient.actor }).click()
+  const input = page.getByRole('textbox', { name: 'Message ' + recipient.actor, exact: true })
+  await input.fill('Check the western trail')
+  await expect(page.getByRole('button', { name: /^Worker:/ })).toContainText(recipient.actor)
+  await input.press('Control+Enter')
+  await expect.poll(async () => (await observations(request)).commands.map((item: { command: { target: unknown } }) => item.command.target))
+    .toEqual([recipient])
 })

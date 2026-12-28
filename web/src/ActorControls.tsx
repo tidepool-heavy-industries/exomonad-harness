@@ -106,12 +106,14 @@ export function ActorComposer({ data, route, unavailable, ready, onHostCommand, 
   const feedbackAlreadyReported = latestInput && feedback?.operationId === latestInput.submission.operation_id;
   return <section className={`host-controls worker-chat-composer${compact ? ' is-compact' : ''}`} aria-label="Message composer">
     {target && block && <RecoveryControls target={target} block={block} ready={enabled} submit={onHostCommand} retry={onRetry} continuationFailure={continuationRefusal(target, block, operations)} onResult={result => setFeedback(result.kind === 'blocked' ? { text: result.reason, refused: true } : undefined)} operations={operations} />}
-    {actor?.inference && actor.inference.state !== 'idle' && !block && <div className="composer-state">
+    {actor && (actor.activeRound || (actor.inference && actor.inference.state !== 'idle' && !block)) && <div className="composer-state">
       <p role="status">{!['running', 'waiting'].includes(actor.lifecycle) ? `Read-only · ${actor.lifecycle}`
+        : !actor.inference || actor.inference.state === 'idle' ? 'Response in progress'
         : actor.inference.state === 'blocked' ? 'Response interrupted'
         : actor.inference.state === 'auto_retry' ? `Retrying response · attempt ${actor.inference.attempt} of ${actor.inference.maximum} after ${actor.inference.delayMs / 1000}s`
         : actor.inference.state === 'recovering' ? 'Retry requested'
         : actor.inference.state === 'running' ? 'Working' : 'Ready for input'}</p>
+        {actor.activeRound && <button className="composer-interrupt" type="button" aria-label="Interrupt" title="Interrupt the active response" disabled={!enabled} onClick={interrupt}><ComposerIcon name="interrupt" /><span>Interrupt</span></button>}
     </div>}
     {!ready && <p className="composer-connection" role="status">Disconnected · draft kept; reconnect to send.</p>}
     {!onHostCommand && <p className="composer-connection" role="status">Messaging is unavailable in this view.</p>}
@@ -137,7 +139,6 @@ export function ActorComposer({ data, route, unavailable, ready, onHostCommand, 
       </div>
       <div className="composer-toolbar">
         <button className="composer-collapse" type="button" aria-label="Read conversation" title="Hide composer" aria-expanded={!compact} aria-controls="actor-composer-body" onClick={() => setReadingMode(true)}><ComposerIcon name="collapse" /></button>
-        {actor?.activeRound && <button className="composer-interrupt" type="button" aria-label="Interrupt" title="Interrupt the active response" disabled={!enabled} onClick={interrupt}><ComposerIcon name="interrupt" /><span>Interrupt</span></button>}
         <button className="composer-send" type="submit" disabled={!enabled || !draft.text.trim()} aria-label="Send input" aria-keyshortcuts="Control+Enter Meta+Enter" title="Send (Ctrl/Cmd+Enter)"><span>Send</span><ComposerIcon name="send" /></button>
       </div>
     </form>

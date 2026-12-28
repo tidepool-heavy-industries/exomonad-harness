@@ -22,7 +22,7 @@
 .tool-results { border-block-start: 1px solid var(--soft-line, var(--line)); padding-block: .55rem; }
 .tool-results h4 { margin: 0 0 .3rem; color: var(--muted); font-size: var(--diagnostic-size); font-weight: 550; }
 .tool-result + .tool-result { margin-block-start: .65rem; }
-.tool-result[data-timeline-key] { scroll-margin-top: calc(var(--chat-attention-height, 0px) + var(--chat-jump-height, 0px) + 12px); }
+.tool-result[data-timeline-key] { scroll-margin-top: calc(var(--chat-attention-height, 0px) + 12px); }
 .execution-log { border-block-start: 1px solid var(--soft-line, var(--line)); color: var(--muted); font-size: var(--diagnostic-size); }
 .execution-log > summary { width: fit-content; padding-block: .35rem; cursor: pointer; }
 .execution-log > summary:hover { color: var(--ink); }

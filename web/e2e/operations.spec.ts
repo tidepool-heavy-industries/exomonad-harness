@@ -1,6 +1,6 @@
 import { test, expect } from '@playwright/test'
 import { snapshot, target } from './fixtures.mjs'
-import { control, openFixture, view, chooseWorker, observations } from './support'
+import { openWorkers, control, openFixture, view, chooseWorker, observations } from './support'
 
 const composer=(page:any)=>page.getByRole('textbox', { name: /^Message / })
 const send=(page:any)=>page.getByRole('button',{name:'Send input',exact:true})
@@ -130,6 +130,7 @@ test('actor replacement cannot retarget a selected incarnation or its draft',asy
   expect(new URL(page.url()).searchParams.get('incarnation')).toBe(target.incarnation)
   await expect(composer(page)).toHaveValue('Draft for the original incarnation')
   expect((await observations(request)).commands).toHaveLength(0)
+  await openWorkers(page)
   await page.getByRole('complementary',{name:'Workers'}).getByRole('link',{name:target.actor,exact:true}).and(page.locator('a[href*="incarnation=replacement-incarnation"]')).click()
   await composer(page).fill('Explicit replacement draft')
   await send(page).click()

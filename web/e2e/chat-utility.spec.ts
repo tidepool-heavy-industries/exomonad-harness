@@ -1,13 +1,7 @@
-import { test, expect, type Page } from '@playwright/test'
+import { test, expect } from '@playwright/test'
 import { actorSnapshot, entries } from './chat-fixtures'
 import { target } from './fixtures.mjs'
-import { audit, captureViewport, chooseWorker, control, observations, openFixture } from './support'
-
-async function switchWorker(page: Page, name: string) {
-  const switcher = page.getByRole('button', { name: /^Worker:/ })
-  if (await switcher.getAttribute('aria-expanded') !== 'true') await switcher.click()
-  await page.getByRole('complementary', { name: 'Workers' }).getByRole('link', { name, exact: true }).click()
-}
+import { audit, captureViewport, chooseWorker, control, observations, openFixture, switchWorker } from './support'
 
 for (const width of [320, 390]) {
   test(`narrow chat preserves drafts and makes the active form visible at ${width}px`, async ({ page, request }, info) => {
@@ -27,7 +21,8 @@ for (const width of [320, 390]) {
     await info.attach('task-space', { body: JSON.stringify({ width, usableHeight, banner, viewport, compact }), contentType: 'application/json' })
     await captureViewport(page, info, `utility-${width}-viewport`)
     await input.fill('Keep my worker draft\nwhile I answer the form')
-    await expect.poll(async () => (await input.boundingBox())!.height).toBeGreaterThanOrEqual(76)
+    await expect.poll(async () => (await input.boundingBox())!.height).toBeGreaterThan(compact!.height)
+    await expect.poll(() => input.evaluate(field => field.scrollHeight - field.clientHeight)).toBeLessThanOrEqual(1)
     await switchWorker(page, '/root')
     await expect(page.getByRole('textbox', { name: 'Message /root', exact: true })).toHaveValue('')
     await page.getByRole('textbox', { name: 'Message /root', exact: true }).fill('A separate root draft')

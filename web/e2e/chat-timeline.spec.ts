@@ -1,7 +1,7 @@
 import { test, expect, type Locator, type Page, type APIRequestContext } from '@playwright/test'
 import type { ChatEntry, ChatTool, ChatPage } from '../src/generated/chat'
 import { snapshot, target } from './fixtures.mjs'
-import { control, openFixture, observations, openWorkers, view } from './support'
+import { control, openFixture, observations, switchWorker, view } from './support'
 const hash = 'a'.repeat(64)
 const modelOrigin = { kind: 'embedded' as const, ...target }
 const origin: ChatPage['origin'] = { run: target.run, nativeActor: '7', incarnation: '1' }
@@ -10,7 +10,7 @@ function actorSnapshot() { const data = snapshot(); data.actors = data.actors.ma
 async function openChat(page: Page, request: APIRequestContext, entries: unknown[]) {
   await openFixture(page, request, { snapshot: actorSnapshot(), chatEntries: entries })
   await page.goto(`/chat/root/worker?run=${target.run}&incarnation=${target.incarnation}`)
-  await expect(page.getByRole('heading', { name: '/root/worker', exact: true })).toBeVisible()
+  await expect(page.getByRole('textbox', { name: 'Message /root/worker', exact: true })).toBeEnabled()
 }
 
 test('chat latest page loads once and older pages preserve chronology and repeated text', async ({ page, request }) => {
@@ -211,13 +211,8 @@ test('restores the same reading row and offset after leaving the conversation', 
   await expect.poll(async () => Math.abs(await offset() - originalOffset)).toBeLessThan(1)
   await expect(page.getByText('New activity while looking at Timeline')).not.toBeInViewport()
 
-  async function select(name: string) {
-    await openWorkers(page)
-    await page.getByRole('complementary', { name: 'Workers' }).getByRole('link', { name, exact: true }).click()
-  }
-  await select('/root')
-  await expect(page.getByRole('heading', { name: '/root', exact: true })).toBeVisible()
-  await select('/root/worker')
+  await switchWorker(page, '/root')
+  await switchWorker(page, '/root/worker')
   await expect(row).toBeInViewport()
   await expect.poll(async () => Math.abs(await offset() - originalOffset)).toBeLessThan(1)
 })

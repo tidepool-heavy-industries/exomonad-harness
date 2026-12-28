@@ -1,6 +1,6 @@
 import { test, expect } from '@playwright/test'
 import { snapshot } from './fixtures.mjs'
-import { control, view, noOverflow } from './support'
+import { openWorkers, control, view, noOverflow } from './support'
 
 for(const workers of [200,2000]) {
   test(`${workers} workers with many requests keep DOM rows bounded and unrelated tree DOM unchanged`,async({page,request},testInfo)=>{
@@ -13,7 +13,7 @@ for(const workers of [200,2000]) {
         root.fixtureMetrics.longTasks.push(...list.getEntries().map(e=>({start:e.startTime,duration:e.duration})))
       }).observe({type:'longtask',buffered:true})
     })
-    await page.goto('/')
+    await page.goto('/tree')
     await expect(page.getByRole('heading',{name:'Tree',exact:true})).toBeVisible()
     const tree=page.getByRole('region',{name:'Worker hierarchy'})
     await expect(tree).toBeVisible()
@@ -40,6 +40,7 @@ for(const workers of [200,2000]) {
     expect(inboxRows).toBeGreaterThan(0)
     expect(inboxRows).toBeLessThanOrEqual(50)
     await view(page,'Chat')
+  await openWorkers(page)
     const actorRows=await page.getByRole('complementary',{name:'Workers'}).getByRole('link').count()
     expect(actorRows).toBeGreaterThan(0)
     expect(actorRows).toBeLessThanOrEqual(100)

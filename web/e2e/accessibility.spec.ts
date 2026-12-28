@@ -46,7 +46,7 @@ for (const theme of ['light','dark'] as const) {
       await expect(page.getByRole('heading',{name:'Operator sign in'})).toBeVisible()
       await audit(page,testInfo,`${theme}-zoom-sign-in`)
       await control(request,'reset')
-      await page.reload()
+      await page.goto(baseURL + '/tree')
       await expect(page.getByRole('heading',{name:'Tree',exact:true})).toBeVisible()
       for (const name of ['Tree','Timeline','Inbox','Chat']) {
         await view(page,name)
