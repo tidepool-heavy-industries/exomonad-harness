@@ -25,7 +25,7 @@
 .worker-picker li:has(a[aria-current="page"]) { background: var(--panel); }
 .worker-picker li a { display: block; font-size: 14px; font-weight: 500; text-decoration: none; color: var(--ink); }
 .worker-picker li a::after { content: ""; position: absolute; inset: 0; }
-.worker-picker li a[aria-current="page"] { color: var(--accent); font-weight: 600; }
+.worker-picker li a[aria-current="page"] { color: var(--link); font-weight: 600; }
 .worker-picker li a:hover { color: var(--link); text-decoration: underline; }
 .worker-picker .meta { margin-top: 2px; }
 .worker-chat-conversation {
