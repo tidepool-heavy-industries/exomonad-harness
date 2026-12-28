@@ -1,17 +1,17 @@
-import { useLayoutEffect, useRef, type ReactNode, type RefObject } from 'react'
+import { memo, useCallback, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react'
 import { actorOutputKey, type ActorOutputOrigin } from './actor-output'
 import MountedForm from './MountedForm'
-import { outputKey, originKey, type LiveOutput, type OutputOrigin } from './live-output'
-import { projectTimeline } from './chat-timeline'
+import { originKey, type LiveOutput, type OutputOrigin } from './live-output'
+import { projectTimeline, reuseTimelineRow, type TimelineRow } from './chat-timeline'
 import type { UnifiedEntry } from './conversation-client'
-import type { ExchangeObservation, ToolJobObservation } from './ToolActivity'
+import { indexToolJobs, toolJobs, type ExchangeObservation, type ToolJobObservation } from './ToolActivity'
 import { PresentationMemory } from './presentation-state'
 import { TimelineContent, UnifiedOutput } from './ConversationContent'
 import { useConversationHistory } from './useConversationHistory'
-import { useConversationViewport, useConversationViewportUpdates } from './useConversationViewport'
+import { useConversationViewport } from './useConversationViewport'
+import { hasChatSelection, useChatSelection } from './chat-selection'
 import ToolSequence from './ToolSequence'
 import { groupToolSequences } from './tool-sequences'
-import type { TimelineRow } from './chat-timeline'
 import './UnifiedChat.css'
 
 export { decodeUnifiedPage } from './conversation-client'
@@ -19,72 +19,111 @@ export type { UnifiedEntry, UnifiedPage } from './conversation-client'
 
 export interface UnifiedChatProps {
   viewportRef?: RefObject<HTMLElement>
+  contentRef?: RefObject<HTMLElement>
+  viewportKey?: string
   jobs?: readonly ToolJobObservation[]
   origin: ActorOutputOrigin; requestId?: string; revision?: string; ready: boolean; active: boolean; onAuthExpired?: () => void; legacy?: ReactNode
   liveOutput?: readonly LiveOutput[]; modelOrigin?: OutputOrigin; requests?: ReadonlyMap<string, ExchangeObservation>
 }
-export default function UnifiedChat(props: UnifiedChatProps) { return <UnifiedChatView key={actorOutputKey(props.origin)} {...props} /> }
-function UnifiedChatView({ viewportRef, origin, requestId, revision, ready, active, onAuthExpired, legacy, liveOutput = [], requests, jobs = [], modelOrigin }: UnifiedChatProps) {
-  const viewport = useConversationViewport(viewportRef)
-  const { section, pinned, newActivity } = viewport
-  const { page, entries, older, issue, loadingOlder, windowed, updateForm, loadOlder, returnToLatest, refresh } = useConversationHistory({ origin, requestId, revision, ready, active, onAuthExpired }, viewport)
+const noOutput: readonly LiveOutput[] = []
+const noJobs: readonly ToolJobObservation[] = []
+
+export default memo(function UnifiedChat(props: UnifiedChatProps) {
+  const key = props.viewportKey ?? actorOutputKey(props.origin)
+  return <UnifiedChatView key={key} {...props} viewportKey={key} />
+})
+
+function UnifiedChatView({ viewportRef, contentRef, viewportKey, origin, requestId, revision, ready, active, onAuthExpired, legacy, liveOutput = noOutput, requests, jobs = noJobs, modelOrigin }: UnifiedChatProps & { viewportKey: string }) {
   const attention = useRef<HTMLElement>(null)
+  const viewport = useConversationViewport(viewportKey, viewportRef, contentRef, attention)
+  const { section, pinned, reading, newActivity } = viewport
+  const history = useConversationHistory({ origin, requestId, revision, ready, active, onAuthExpired }, viewport)
+  const { page, entries, older, issue, loadingOlder, windowed, loadOlder, refresh } = history
+  const historyActions = useRef(history)
+  useLayoutEffect(() => { historyActions.current = history })
+  const refreshHistory = useCallback(() => historyActions.current.refresh(), [])
+  const updateForm = useCallback((form: Parameters<typeof history.updateForm>[0]) => historyActions.current.updateForm(form), [])
+
   const lastFormJump = useRef<string>()
   const observedFinals = useRef<ReadonlySet<string>>(new Set())
-  const scopedOutput = modelOrigin ? liveOutput.filter(item => originKey(item.origin) === originKey(modelOrigin)) : []
-  const projected = projectTimeline(origin, entries, scopedOutput, modelOrigin)
-  // Retain only exact keys still present in the already bounded live preview set.
-  // Window eviction cannot revoke a final publication already rendered here.
-  const residentPreviewKeys = new Set(projectTimeline(origin, [], scopedOutput, modelOrigin).map(row => row.key))
-  const knownFinals = new Set([...observedFinals.current].filter(key => residentPreviewKeys.has(key)))
-  const rows = projected.filter(row => row.kind !== 'live' || !knownFinals.has(row.key))
-  // Keep disclosure choices with exact rows across grouping and paging changes.
-  // Evicted rows release their memory with the bounded conversation window.
+  const committedRows = useRef(new Map<string, TimelineRow>())
   const rowMemory = useRef(new Map<string, Map<string, boolean>>())
-  const residentKeys = new Set(rows.map(row => row.key))
-  for (const key of rowMemory.current.keys()) if (!residentKeys.has(key)) rowMemory.current.delete(key)
-  for (const row of rows) if (!rowMemory.current.has(row.key)) rowMemory.current.set(row.key, new Map())
-  const openForms = entries.filter((entry): entry is Extract<UnifiedEntry, { kind: 'form' }> => entry.kind === 'form' && entry.form.state === 'open')
+  const modelId = modelOrigin && originKey(modelOrigin)
+  const outputOriginId = actorOutputKey(origin)
+  const scopedOutput = useMemo(() => modelId ? liveOutput.filter(item => originKey(item.origin) === modelId) : noOutput, [liveOutput, modelId])
+  const jobIndex = useMemo(() => indexToolJobs(jobs, modelOrigin), [jobs, modelId])
+  const { rows, groups, rowIndex, memories, finals } = useMemo(() => {
+    const projected = projectTimeline(origin, entries, scopedOutput, modelOrigin)
+    // Window eviction cannot revoke an exact publication already rendered here.
+    const finals = new Set([...observedFinals.current].filter(key => projected.previewKeys.has(key)))
+    for (const row of projected.rows) if (row.kind !== 'live' && projected.previewKeys.has(row.key)) finals.add(row.key)
+    const rows = projected.rows.filter(row => row.kind !== 'live' || !finals.has(row.key))
+      .map(row => reuseTimelineRow(committedRows.current.get(row.key), row))
+    const rowIndex = new Map(rows.map(row => [row.key, row]))
+    const memories = new Map(rows.map(row => [row.key, rowMemory.current.get(row.key) ?? new Map<string, boolean>()]))
+    const groups = groupToolSequences(rows).map(group => group.kind === 'row'
+      ? group
+      : { ...group, memories: group.rows.map(row => memories.get(row.key)!) })
+    return { rows, groups, rowIndex, memories, finals }
+  }, [entries, scopedOutput, outputOriginId, modelId])
   useLayoutEffect(() => {
-    const element = attention.current
-    const update = () => section.current?.style.setProperty('--chat-attention-height', `${element?.getBoundingClientRect().height ?? 0}px`)
-    update()
-    const observer = typeof ResizeObserver === 'undefined' ? undefined : new ResizeObserver(update)
-    if (element) observer?.observe(element)
-    return () => observer?.disconnect()
-  }, [active, openForms.length, ready])
+    committedRows.current = rowIndex
+    rowMemory.current = memories
+    observedFinals.current = finals
+  }, [rowIndex, memories, finals])
+
+  const openForms = useMemo(() => entries.filter((entry): entry is Extract<UnifiedEntry, { kind: 'form' }> => entry.kind === 'form' && entry.form.state === 'open'), [entries])
   function jumpToForm() {
     const index = openForms.findIndex(entry => entry.form.opening.mountId === lastFormJump.current)
     const next = openForms[(index + 1) % openForms.length]
     if (!next) return
     lastFormJump.current = next.form.opening.mountId
     const form = [...(section.current?.querySelectorAll<HTMLElement>('[data-mount-id]') ?? [])].find(element => element.dataset.mountId === next.form.opening.mountId)
-    pinned.current = false
+    viewport.stopFollowing()
     const target = form?.querySelector<HTMLElement>('input:not(:disabled), textarea:not(:disabled), select:not(:disabled)') ?? form
-    form?.scrollIntoView({ block: 'start' })
+    form?.scrollIntoView?.({ block: 'start' })
     target?.focus({ preventScroll: true })
+    viewport.preserveAnchor()
   }
-  const liveVersion = JSON.stringify(scopedOutput.map(item => [outputKey(item), item.version, item.streaming]))
-  useConversationViewportUpdates(viewport, entries, liveVersion)
+  const previousLive = useRef(noOutput)
+  useChatSelection(section, entries, scopedOutput)
   useLayoutEffect(() => {
-    for (const row of projected) if (row.kind !== 'live' && residentPreviewKeys.has(row.key)) knownFinals.add(row.key)
-    observedFinals.current = knownFinals
-  }, [entries, liveVersion])
-  const failedRequests = [...(requests?.values() ?? [])].filter(item => item.state === 'failed'
-    && entries.some(entry => entry.kind === 'message' && entry.requestId === item.id))
-  function renderRow(row: TimelineRow) {
-    return <div role="listitem" className="timeline-row" key={row.key} tabIndex={-1} data-timeline-key={row.key} data-sequence={'entry' in row ? row.entry.sequence : undefined}>
-      <PresentationMemory memory={rowMemory.current.get(row.key)}><TimelineContent onRevealActivity={viewport.revealRow} row={row} streamingActive={ready && active} requests={requests} jobs={jobs} modelOrigin={modelOrigin} /></PresentationMemory>
-      {row.kind === 'entry' && row.entry.kind === 'output' && <UnifiedOutput entry={row.entry} origin={origin} ready={ready} active={active} onAuthExpired={onAuthExpired} onExpanded={refresh} />}
-      {row.kind === 'entry' && row.entry.kind === 'form' && <MountedForm form={row.entry.form} ready={ready} active={active} onAuthExpired={onAuthExpired} onStateChange={updateForm} />}
-      {'entry' in row && row.entry.kind !== 'message' && <details className="timeline-metadata"><summary>Publication details</summary><p>Sequence {row.entry.sequence}</p>{row.entry.kind === 'oversized' && <p>Exchange {row.entry.requestId} · position {row.entry.position}</p>}</details>}
-    </div>
+    if (previousLive.current !== scopedOutput && scopedOutput.length && (!pinned.current || hasChatSelection(section.current))) viewport.notifyActivity()
+    previousLive.current = scopedOutput
+    viewport.refreshLayout(!!page)
+  }, [entries, scopedOutput, page, active])
+
+  const [jumpTarget, setJumpTarget] = useState<string>()
+  useLayoutEffect(() => {
+    if (jumpTarget && viewport.revealRow(jumpTarget)) setJumpTarget(undefined)
+  }, [jumpTarget, rows])
+  function returnToLatest() {
+    viewport.jumpToLatest()
+    history.returnToLatest()
   }
+  const failedRequests = useMemo(() => {
+    const requestIds = new Set(entries.flatMap(entry => entry.kind === 'message' ? [entry.requestId] : []))
+    return [...(requests?.values() ?? [])].filter(item => item.state === 'failed' && requestIds.has(item.id))
+  }, [requests, entries])
+  const renderRow = useCallback((row: TimelineRow) => {
+    const request = row.kind === 'live' ? row.live[0]?.requestId : row.entry.kind === 'message' ? row.entry.requestId : undefined
+    const exchange = request ? requests?.get(request) : undefined
+    const matchedJobs = row.kind === 'activity' ? toolJobs(jobIndex, row.entry.tool?.operation) : undefined
+    return <TimelineItem key={row.key} row={row} memory={memories.get(row.key)!} origin={origin} ready={ready} active={active}
+      exchange={exchange} jobs={matchedJobs} onRevealActivity={setJumpTarget} onAuthExpired={onAuthExpired} onExpanded={refreshHistory} updateForm={updateForm} />
+  }, [memories, outputOriginId, ready, active, requests, jobIndex, onAuthExpired, refreshHistory, updateForm])
+  const groupElements = useMemo(() => groups.map(group => group.kind === 'row' ? renderRow(group.row)
+    : <div role="listitem" key={group.key} data-timeline-key={group.key} className="tool-sequence-row"><ToolSequence memories={group.memories}
+      reveal={group.rows.some(row => row.key === jumpTarget || row.key === viewport.restoringKey)}
+      streamingActive={ready && active} rows={group.rows} renderRow={renderRow} requests={requests} jobIndex={jobIndex} /></div>),
+  [groups, renderRow, jumpTarget, viewport.restoringKey, ready, active, requests, jobIndex])
+
   return <section ref={section} className="unified-chat" aria-label="Conversation" aria-busy={ready && !page}>
     {active && openForms.length > 0 && <nav ref={attention} className="chat-attention" aria-label="Pending responses">
       <span role="status">{openForms.length} {openForms.length === 1 ? 'response' : 'responses'} needed <small>in loaded history{!ready ? ' · reconnect to respond' : ''}</small></span>
       <button type="button" onClick={jumpToForm}>{openForms.length === 1 ? 'Jump to form' : 'Jump to next form'}</button>
     </nav>}
+    {(reading || newActivity) && <button type="button" className="new-activity" onClick={returnToLatest}>{newActivity ? 'New activity ↓' : 'Jump to latest ↓'}</button>}
     <div className="toolbar"><h2>Conversation</h2><div className="host-actions"><button type="button" disabled={!ready} onClick={returnToLatest}>Latest messages</button><button type="button" disabled={!ready} onClick={refresh}>Refresh conversation</button></div></div>
     {!ready && <p role="status">Host unavailable; retained conversation entries remain visible.</p>}
     {!modelOrigin && liveOutput.length > 0 && <p role="status">Live output is unavailable for this actor.</p>}
@@ -92,10 +131,34 @@ function UnifiedChatView({ viewportRef, origin, requestId, revision, ready, acti
     {older !== null && <button type="button" className="load-older" disabled={!ready || loadingOlder} onClick={() => void loadOlder()}>{loadingOlder ? 'Loading older messages…' : 'Load older messages'}</button>}
     {page?.legacyHistory && older === null && <details><summary>Legacy message history</summary><p className="meta">Older messages use retained request order. Their order relative to displays and forms is unavailable before sequence {page.cutoverSequence}.</p>{legacy}</details>}
     {failedRequests.map(item => <div className="error" role="alert" key={item.id}><strong>Response interrupted</strong><details><summary>Response details</summary><p>{item.detail ?? 'The model request failed.'}</p>{item.id}</details></div>)}
-    <div className="unified-entries" role="list" aria-label="Conversation entries">{groupToolSequences(rows).map(group => group.kind === 'row' ? renderRow(group.row)
-      : <div role="listitem" key={group.key} data-timeline-key={group.key} className="tool-sequence-row"><ToolSequence memories={group.rows.map(row => rowMemory.current.get(row.key)!)} streamingActive={ready && active} rows={group.rows} renderRow={renderRow} requests={requests} jobs={jobs} modelOrigin={modelOrigin} /></div>)}</div>
-    {newActivity && <button type="button" className="new-activity" onClick={returnToLatest}>New activity ↓</button>}
-    {windowed && <div className="history-controls"><p className="meta">Showing a bounded history window. Additional messages remain in retained history.</p><button type="button" disabled={!ready} onClick={returnToLatest}>Return to latest messages</button></div>}
+    <div className="unified-entries" role="list" aria-label="Conversation entries">{groupElements}</div>
+    {(windowed || viewport.positionUnavailable) && <div className="history-controls">
+      <p className="meta">{viewport.positionUnavailable ? 'Your previous reading position is outside the loaded messages.' : 'Showing a bounded history window. Additional messages remain in retained history.'}</p>
+      <button type="button" onClick={returnToLatest}>Return to latest messages</button>
+    </div>}
     {page && !entries.length && !scopedOutput.length && !page.legacyHistory && !issue && <p>No conversation entries have been retained yet.</p>}
   </section>
 }
+
+interface ItemProps {
+  row: TimelineRow
+  memory: Map<string, boolean>
+  origin: ActorOutputOrigin
+  ready: boolean
+  active: boolean
+  exchange?: ExchangeObservation
+  jobs?: readonly ToolJobObservation[]
+  onRevealActivity: (key: string) => void
+  onAuthExpired?: () => void
+  onExpanded: () => void
+  updateForm: ReturnType<typeof useConversationHistory>['updateForm']
+}
+
+const TimelineItem = memo(function TimelineItem({ row, memory, origin, ready, active, exchange, jobs, onRevealActivity, onAuthExpired, onExpanded, updateForm }: ItemProps) {
+  return <div role="listitem" className="timeline-row" tabIndex={-1} data-timeline-key={row.key} data-sequence={'entry' in row ? row.entry.sequence : undefined}>
+    <PresentationMemory memory={memory}><TimelineContent onRevealActivity={onRevealActivity} row={row} streamingActive={ready && active} exchange={exchange} jobs={jobs} /></PresentationMemory>
+    {row.kind === 'entry' && row.entry.kind === 'output' && <UnifiedOutput entry={row.entry} origin={origin} ready={ready} active={active} onAuthExpired={onAuthExpired} onExpanded={onExpanded} />}
+    {row.kind === 'entry' && row.entry.kind === 'form' && <MountedForm form={row.entry.form} ready={ready} active={active} onAuthExpired={onAuthExpired} onStateChange={updateForm} />}
+    {'entry' in row && row.entry.kind !== 'message' && <details className="timeline-metadata"><summary>Publication details</summary><p>Sequence {row.entry.sequence}</p>{row.entry.kind === 'oversized' && <p>Exchange {row.entry.requestId} · position {row.entry.position}</p>}</details>}
+  </div>
+})

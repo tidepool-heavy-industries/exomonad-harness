@@ -1,10 +1,11 @@
 import { createRef } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import UnifiedChat, { decodeUnifiedPage } from './UnifiedChat'
+import { clearConversationViewportRetention } from './useConversationViewport'
 import { clearMountedFormDrafts } from './MountedForm'
 
-afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); clearMountedFormDrafts() })
+afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); clearMountedFormDrafts(); clearConversationViewportRetention() })
 
 describe('unified conversation pages', () => {
   const origin = { run: 'r', nativeActor: '3', incarnation: '1' }
@@ -32,11 +33,10 @@ describe('unified conversation pages', () => {
     let entries: unknown[] = []
     vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ origin, entries, cutoverSequence: '0', legacyHistory: false, nextAfter: null, previousBefore: null }))))
     const mounted = render(<UnifiedChat origin={origin} modelOrigin={modelOrigin} ready active={false} liveOutput={[live]} />)
-    const source = await screen.findByText('observe value')
-    expect(source).not.toBeVisible()
-    const group = screen.getByLabelText('Tool activity group') as HTMLDetailsElement
+    const group = await screen.findByLabelText('Tool activity group') as HTMLDetailsElement
+    expect(group.querySelector('.tool-source')).toBeNull()
     group.open = true; fireEvent(group, new Event('toggle'))
-    expect(source).toBeVisible()
+    expect(screen.getByText('observe value')).toBeVisible()
     const disclosure = screen.getByText('Tool evidence').closest('details')!
     disclosure.open = true; fireEvent(disclosure, new Event('toggle'))
     const hash = 'a'.repeat(64)
@@ -70,8 +70,7 @@ describe('unified conversation pages', () => {
       return new Response(JSON.stringify({ origin, entries: older ? [tool('1')] : [tool('2'), { ...tool('2'), sequence: '3', item: { type: 'custom_tool_call_output', call_id: '2', output: 'Long retained result\n'.repeat(100) } }], cutoverSequence: '0', legacyHistory: false, nextAfter: null, previousBefore: older ? null : '2' }))
     }))
     render(<UnifiedChat origin={origin} modelOrigin={modelOrigin} ready active={false} />)
-    await screen.findByRole('heading', { name: 'haskell' })
-    const group = screen.getByLabelText('Tool activity group') as HTMLDetailsElement
+    const group = await screen.findByLabelText('Tool activity group') as HTMLDetailsElement
     group.open = true; fireEvent(group, new Event('toggle'))
     const evidence = screen.getByText('Tool evidence').closest('details')!
     evidence.open = true; fireEvent(evidence, new Event('toggle'))
@@ -210,7 +209,7 @@ describe('unified conversation pages', () => {
       const offset = row.getBoundingClientRect().top
       fireEvent.click(screen.getByRole('button', { name: 'Load older messages' }))
       await screen.findByText('message 10')
-      expect(row.getBoundingClientRect().top).toBe(offset)
+      await waitFor(() => expect(row.getBoundingClientRect().top).toBe(offset))
       expect(scroller.scrollTop).toBe(100)
       latest = [...latest, entry(50)]
       mounted.rerender(view(1))
@@ -219,8 +218,36 @@ describe('unified conversation pages', () => {
       expect(screen.queryByText('message 50')).toBeNull()
       fireEvent.click(screen.getByRole('button', { name: 'New activity ↓' }))
       await screen.findByText('message 50')
-      expect(scroller.scrollTop).toBe(scroller.scrollHeight)
+      await waitFor(() => expect(scroller.scrollTop).toBe(scroller.scrollHeight))
     } finally { rect.mockRestore() }
+  })
+
+  it('reacts to outgoing content growth without a history or live-output update', async () => {
+    const viewportRef = createRef<HTMLDivElement>()
+    const contentRef = createRef<HTMLDivElement>()
+    const observed: Element[] = []
+    let resized: () => void = () => {}
+    vi.stubGlobal('ResizeObserver', class {
+      constructor(callback: () => void) { resized = callback }
+      observe(target: Element) { observed.push(target) }
+      disconnect() {}
+    })
+    const view = (outgoing?: string) => <div ref={viewportRef} style={{ overflowY: 'auto' }}>
+      <div ref={contentRef}><UnifiedChat origin={origin} viewportRef={viewportRef} contentRef={contentRef} ready={false} active={false} />
+        {outgoing && <div data-conversation-row={outgoing}>{outgoing}</div>}
+      </div>
+    </div>
+    const mounted = render(view())
+    const viewport = viewportRef.current!
+    expect(observed).toEqual([viewport, contentRef.current])
+    Object.defineProperties(viewport, {
+      clientHeight: { value: 100 },
+      scrollHeight: { get: () => 200 + 90 * viewport.querySelectorAll('[data-conversation-row]').length },
+    })
+    await waitFor(() => expect(viewport.scrollTop).toBe(200))
+    mounted.rerender(view('New local message'))
+    act(resized)
+    await waitFor(() => expect(viewport.scrollTop).toBe(290))
   })
 
   it('retains a mounted draft and publication rank through disconnection and a new head', async () => {

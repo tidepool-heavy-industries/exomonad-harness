@@ -2,7 +2,7 @@ import { actorOutputKey, type ActorOutputOrigin } from './actor-output'
 import { type LiveOutput, type OutputOrigin, originKey, outputKey } from './live-output'
 import type { ChatOperation } from './generated/chat'
 import { compareDecimal } from './decimal'
-import type { UnifiedEntry } from './UnifiedChat'
+import type { UnifiedEntry } from './conversation-client'
 export type { ChatTool } from './generated/chat'
 
 export type ToolOperation = ChatOperation
@@ -13,6 +13,22 @@ export type TimelineRow =
   | { kind: 'activity'; key: string; entry: MessageEntry; results: readonly MessageEntry[] }
   | { kind: 'result'; key: string; entry: MessageEntry; invocationKey?: string; invocation?: MessageEntry }
 
+function sameItems<T>(previous: readonly T[], next: readonly T[]) {
+  return previous.length === next.length && previous.every((item, index) => item === next[index])
+}
+
+/** Reuse unchanged row inputs when only a live preview or one publication changes. */
+export function reuseTimelineRow(previous: TimelineRow | undefined, next: TimelineRow): TimelineRow {
+  if (!previous || previous.kind !== next.kind) return next
+  if (previous.kind === 'live' && next.kind === 'live') return sameItems(previous.live, next.live) ? previous : next
+  if (previous.kind === 'live' || next.kind === 'live' || previous.entry !== next.entry) return next
+  if (previous.kind === 'activity' && next.kind === 'activity') return sameItems(previous.results, next.results) ? previous : next
+  if (previous.kind === 'result' && next.kind === 'result') {
+    return previous.invocation === next.invocation && previous.invocationKey === next.invocationKey ? previous : next
+  }
+  return previous
+}
+
 const object = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value)
 export function operationKey(operation: ToolOperation): string { return JSON.stringify([originKey(operation.origin), operation.request, operation.call]) }
 export function toolKind(entry: MessageEntry): 'invocation' | 'result' | undefined {
@@ -21,7 +37,9 @@ export function toolKind(entry: MessageEntry): 'invocation' | 'result' | undefin
     : ['function_call_output', 'custom_tool_call_output'].includes(String(entry.item.type)) ? 'result' : undefined
 }
 function providerItemId(entry: MessageEntry): string | undefined { return entry.providerItemId ?? undefined }
-function liveMessageKey(output: LiveOutput): string { return JSON.stringify(['model-item', originKey(output.origin), output.requestId, output.itemId]) }
+function modelItemKey(origin: string, request: string, item: string): string {
+  return JSON.stringify(['model-item', origin, request, item])
+}
 function storedMessageKey(origin: ActorOutputOrigin, entry: MessageEntry): string | undefined {
   const id = providerItemId(entry)
   // Numeric actor IDs belong to displays; model live origins carry the actor path.
@@ -58,48 +76,53 @@ export function boundEntries(entries: readonly UnifiedEntry[], keep: 'oldest' | 
   return { entries: selected, trimmed: selected.length !== entries.length }
 }
 /** Presentation joins only issuer evidence and exact provider item identity. */
-export function projectTimeline(origin: ActorOutputOrigin, entries: readonly UnifiedEntry[], live: readonly LiveOutput[], modelOrigin?: OutputOrigin): TimelineRow[] {
+export function projectTimeline(origin: ActorOutputOrigin, entries: readonly UnifiedEntry[], live: readonly LiveOutput[], modelOrigin?: OutputOrigin) {
+  const originId = actorOutputKey(origin)
+  const modelId = modelOrigin && originKey(modelOrigin)
   const groups = new Map<string, LiveOutput[]>()
   for (const output of live) {
-    if (!modelOrigin || originKey(output.origin) !== originKey(modelOrigin)) continue
-    const key = liveMessageKey(output)
-    groups.set(key, [...(groups.get(key) ?? []), output])
+    if (!modelId || originKey(output.origin) !== modelId) continue
+    const key = modelItemKey(modelId, output.requestId, output.itemId)
+    const group = groups.get(key)
+    if (group) group.push(output)
+    else groups.set(key, [output])
   }
   const providerCounts = new Map<string, number>()
   for (const entry of entries) if (entry.kind === 'message') {
     const key = storedMessageKey(origin, entry)
     if (key) providerCounts.set(key, (providerCounts.get(key) ?? 0) + 1)
   }
+  function rowKey(entry: UnifiedEntry) {
+    if (modelId && entry.kind === 'message') {
+      const id = providerItemId(entry)
+      const identity = storedMessageKey(origin, entry)
+      if (id && identity && providerCounts.get(identity) === 1) return modelItemKey(modelId, entry.requestId, id)
+    }
+    return JSON.stringify(['publication', originId, entry.sequence])
+  }
   const invocations = new Map<string, MessageEntry>()
   const results = new Map<string, MessageEntry[]>()
   for (const entry of entries) if (entry.kind === 'message' && entry.tool) {
     const key = operationKey(entry.tool.operation)
     if (toolKind(entry) === 'invocation') invocations.set(key, entry)
-    if (toolKind(entry) === 'result') results.set(key, [...(results.get(key) ?? []), entry])
+    if (toolKind(entry) === 'result') {
+      const group = results.get(key)
+      if (group) group.push(entry)
+      else results.set(key, [entry])
+    }
   }
   const consumed = new Set<string>()
   const rows: TimelineRow[] = entries.map(entry => {
-    const occurrence = JSON.stringify(['publication', actorOutputKey(origin), entry.sequence])
-    if (entry.kind !== 'message') return { kind: 'entry', key: occurrence, entry }
-    const candidates = [...groups].filter(([, output]) => modelOrigin && originKey(output[0]!.origin) === originKey(modelOrigin) && output[0]!.requestId === entry.requestId && output[0]!.itemId === providerItemId(entry))
-    const identity = storedMessageKey(origin, entry)
-    const matched = identity && providerCounts.get(identity) === 1 && candidates.length === 1 ? candidates[0] : undefined
-    if (matched) consumed.add(matched[0])
-    const id = providerItemId(entry)
-    const key = modelOrigin && id && identity && providerCounts.get(identity) === 1
-      ? JSON.stringify(['model-item', originKey(modelOrigin), entry.requestId, id]) : occurrence
+    const key = rowKey(entry)
+    if (entry.kind !== 'message') return { kind: 'entry', key, entry }
+    if (groups.has(key)) consumed.add(key)
     if (toolKind(entry) === 'invocation') return { kind: 'activity', key, entry, results: entry.tool ? results.get(operationKey(entry.tool.operation)) ?? [] : [] }
     if (toolKind(entry) === 'result') {
       const invocation = entry.tool ? invocations.get(operationKey(entry.tool.operation)) : undefined
-      const invocationId = invocation ? providerItemId(invocation) : undefined
-      const invocationIdentity = invocation ? storedMessageKey(origin, invocation) : undefined
-      const invocationKey = invocation ? modelOrigin && invocationId && invocationIdentity && providerCounts.get(invocationIdentity) === 1
-        ? JSON.stringify(['model-item', originKey(modelOrigin), invocation.requestId, invocationId])
-        : JSON.stringify(['publication', actorOutputKey(origin), invocation.sequence]) : undefined
-      return { kind: 'result', key, entry, invocationKey, invocation }
+      return { kind: 'result', key, entry, invocationKey: invocation && rowKey(invocation), invocation }
     }
     return { kind: 'entry', key, entry }
   })
   for (const [key, output] of groups) if (!consumed.has(key)) rows.push({ kind: 'live', key, live: output.sort((a, b) => compareDecimal(a.version, b.version) || outputKey(a).localeCompare(outputKey(b))) })
-  return rows
+  return { rows, previewKeys: new Set(groups.keys()) }
 }

@@ -2,25 +2,21 @@ import OversizedOutput from './OversizedOutput'
 import { useState } from 'react'
 import HistoryItem from './HistoryItem'
 import { MessageContent, MessagePresentation } from './MessagePresentation'
-import type { HistoryEntry } from './history-client'
 import type { ActorOutputOrigin } from './actor-output'
 import type { UnifiedEntry } from './conversation-client'
-import { outputKey, outputLabels, originKey, type OutputOrigin } from './live-output'
+import { outputKey, outputLabels } from './live-output'
 import type { TimelineRow } from './chat-timeline'
 import { RichViewRenderer } from './rich-view'
 import ToolActivity, { toolCallName, type ExchangeObservation, type ToolJobObservation } from './ToolActivity'
 
-export function TimelineContent({ row, streamingActive, requests, jobs, modelOrigin, onRevealActivity }: { row: TimelineRow; streamingActive: boolean; requests?: ReadonlyMap<string, ExchangeObservation>; jobs: readonly ToolJobObservation[]; modelOrigin?: OutputOrigin; onRevealActivity: (key: string) => void }) {
+export function TimelineContent({ row, streamingActive, exchange, jobs, onRevealActivity }: { row: TimelineRow; streamingActive: boolean; exchange?: ExchangeObservation; jobs?: readonly ToolJobObservation[]; onRevealActivity: (key: string) => void }) {
   if (row.kind === 'activity' || row.kind === 'live' && row.live.every(item => item.channel === 'tool_input' || item.channel === 'tool_arguments')) {
-    const operation = row.kind === 'activity' ? row.entry.tool?.operation : undefined
-    const matchedJobs = operation && modelOrigin && originKey(operation.origin) === originKey(modelOrigin)
-      ? jobs.filter(job => job.kind === 'job' && job.requestId === operation.request && job.callId === operation.call) : []
-    return <ToolActivity row={row} streamingActive={streamingActive} exchange={requests?.get(row.kind === 'activity' ? row.entry.requestId : row.live[0]!.requestId)} jobs={matchedJobs} />
+    return <ToolActivity row={row} streamingActive={streamingActive} exchange={exchange} jobs={jobs} />
   }
   if (row.kind === 'live') return <div className="live-message">{row.live.map(item => <MessagePresentation key={outputKey(item)} listItem={false}
     kind={item.channel === 'reasoning' || item.channel === 'reasoning_summary' ? 'reasoning' : item.channel === 'tool_input' || item.channel === 'tool_arguments' ? 'activity' : 'assistant'}
     title={outputLabels[item.channel]} collapsed={item.channel === 'reasoning' || item.channel === 'reasoning_summary'}
-    status={item.committedHash ? 'Retained preview' : requests?.get(item.requestId)?.state === 'failed' ? 'Interrupted preview' : item.streaming && streamingActive ? 'Streaming' : 'Incomplete'}>
+    status={item.committedHash ? 'Retained preview' : exchange?.state === 'failed' ? 'Interrupted preview' : item.streaming && streamingActive ? 'Streaming' : 'Incomplete'}>
     <MessageContent streaming={item.streaming && streamingActive} text={item.text} label={`${outputLabels[item.channel]} output`} memoryKey={`part:${row.live.indexOf(item)}`} bounded={item.channel === 'tool_input' || item.channel === 'tool_arguments'} format={item.channel === 'assistant' || item.channel === 'refusal' ? 'markdown' : 'plain'} />
     {item.overflow && <p role="status">Live preview is partial. Completed content remains available in retained history.</p>}
   </MessagePresentation>)}</div>
@@ -29,7 +25,7 @@ export function TimelineContent({ row, streamingActive, requests, jobs, modelOri
   if (row.entry.kind === 'oversized') return <OversizedOutput entry={row.entry} />
   return null
 }
-function historyEntry(entry: Extract<UnifiedEntry, { kind: 'message' }>): HistoryEntry { return { position: entry.position, hash: entry.hash, byteLen: String(new TextEncoder().encode(JSON.stringify(entry.item)).length), item: entry.item, modelItem: entry.modelItem } }
+function historyEntry(entry: Extract<UnifiedEntry, { kind: 'message' }>) { return { position: entry.position, hash: entry.hash, item: entry.item, modelItem: entry.modelItem } }
 
 export function UnifiedOutput({ entry, origin, ready, active, onAuthExpired, onExpanded }: {
   entry: Extract<UnifiedEntry, { kind: 'output' }>; origin: ActorOutputOrigin; ready: boolean; active: boolean

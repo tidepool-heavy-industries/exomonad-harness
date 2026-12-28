@@ -128,7 +128,7 @@ export function ordinaryItem(entry: { readonly item: unknown; readonly modelItem
 }
 
 /** Presentation never replaces the wire item; raw formatting happens only on inspection. */
-export default function HistoryItem({ entry, listItem = true, diagnostics = true, publication }: { readonly entry: HistoryEntry; readonly listItem?: boolean; readonly diagnostics?: boolean; readonly publication?: { sequence: string; requestId: string } }) {
+export default function HistoryItem({ entry, listItem = true, diagnostics = true, publication }: { readonly entry: Omit<HistoryEntry, 'byteLen'> & { readonly byteLen?: HistoryEntry['byteLen'] }; readonly listItem?: boolean; readonly diagnostics?: boolean; readonly publication?: { sequence: string; requestId: string } }) {
   const view = useMemo(() => readable(ordinaryItem(entry)), [entry.item, entry.modelItem])
   const [showRaw, setShowRaw] = usePresentationChoice('raw-item')
   const ordinaryRaw = useMemo(() => !view ? JSON.stringify(ordinaryItem(entry), null, 2) : undefined, [entry.item, entry.modelItem, view])
@@ -147,7 +147,7 @@ export default function HistoryItem({ entry, listItem = true, diagnostics = true
   return <MessagePresentation listItem={listItem} kind={view?.kind ?? 'activity'} title={view?.label ?? 'Unrecognized item · Raw data'} collapsed={view?.kind === 'reasoning' && view.texts.length > 0}
     details={diagnostics && !ordinaryMessage ? <>
       {publication && <p className="meta">Sequence {publication.sequence} · exchange {publication.requestId}</p>}
-      <p className="meta">Item {entry.position} · hash {entry.hash} · {entry.byteLen} bytes</p>
+      <p className="meta">Item {entry.position} · hash {entry.hash} {entry.byteLen !== undefined && <>· {entry.byteLen} bytes</>}</p>
       {view?.metadata?.map(({ label, value }) => <p className="meta" key={label}>{label}: <span className="mono">{value}</span></p>)}
       {(view || entry.modelItem !== undefined) && <><button type="button" aria-expanded={showRaw} onClick={() => setShowRaw(!showRaw)}>{showRaw ? 'Hide' : 'Show'} Raw item {entry.position}</button>{rawContent}</>}
     </> : undefined}>

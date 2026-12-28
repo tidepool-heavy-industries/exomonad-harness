@@ -1,6 +1,6 @@
 .unified-chat { min-width: 0; min-height: 0; margin-block: 12px; padding-bottom: 1rem; }
 .unified-entries { display: flex; flex-direction: column; gap: .8rem; }
-.timeline-row { min-width: 0; scroll-margin-top: calc(var(--chat-attention-height, 0px) + 12px); border-bottom: 1px solid var(--line); padding-block: 8px; }
+.timeline-row { min-width: 0; scroll-margin-top: calc(var(--chat-attention-height, 0px) + var(--chat-jump-height, 0px) + 12px); border-bottom: 1px solid var(--line); padding-block: 8px; }
 .timeline-metadata { margin: 0; color: var(--muted); font-size: var(--diagnostic-size); }
 .timeline-metadata summary { cursor: pointer; width: fit-content; }
 .timeline-metadata p { margin: .25rem 0; overflow-wrap: anywhere; }
@@ -8,7 +8,7 @@
 .tool-result-marker { display: flex; flex-wrap: wrap; gap: .7rem; align-items: center; padding: .4rem .8rem; font-size: var(--diagnostic-size); color: var(--muted); }
 .tool-result-marker button { font-size: inherit; }
 .load-older { display: block; margin: .8rem auto; }
-.new-activity { position: sticky; bottom: .5rem; display: block; margin: .5rem auto; z-index: 2; background: var(--panel); border-color: var(--accent); }
+.new-activity { position: sticky; top: calc(var(--chat-attention-height, 0px) + .5rem); display: block; margin: .5rem auto; z-index: 2; background: var(--panel); border-color: var(--accent); }
 
 .chat-attention { position: sticky; top: 0; z-index: 3; display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px 12px; padding: 8px 10px; background: var(--panel); border: 1px solid var(--pending); margin-bottom: 16px; }
 .chat-attention small { display: block; font-size: var(--diagnostic-size); color: var(--muted); }
@@ -32,3 +32,6 @@
 .tool-sequence-result .tool-call-reference { color: inherit; }
 
 .tool-sequence-job { display: inline-block; margin-inline-start: 12px; }
+
+/* The conversation viewport owns scroll anchoring across rendered updates. */
+.worker-chat-scroll:has(.unified-chat), .unified-chat { overflow-anchor: none; }

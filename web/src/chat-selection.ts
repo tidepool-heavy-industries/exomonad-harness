@@ -8,7 +8,7 @@ export function hasChatSelection(section: HTMLElement | null): boolean {
 }
 
 /** Restore an unchanged selection when streamed text nodes or preview views are replaced. */
-export function useChatSelection(section: RefObject<HTMLElement>, entries: unknown, liveVersion: string) {
+export function useChatSelection(section: RefObject<HTMLElement>, entries: unknown, liveOutput: unknown) {
   const saved = useRef<SavedSelection>()
   useEffect(() => {
     function endpoint(node: Node | null, offset: number): Endpoint | undefined {
@@ -54,5 +54,5 @@ export function useChatSelection(section: RefObject<HTMLElement>, entries: unkno
     // Do not silently select different content after a non-append final revision.
     if (candidate.toString() !== value.text) { saved.current = undefined; return }
     selection.setBaseAndExtent(...anchor, ...focus)
-  }, [section, entries, liveVersion])
+  }, [section, entries, liveOutput])
 }

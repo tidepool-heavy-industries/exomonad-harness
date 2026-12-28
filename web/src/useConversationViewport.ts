@@ -1,77 +1,195 @@
-import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react'
-import { hasChatSelection, useChatSelection } from './chat-selection'
+import { useEffect, useRef, useState, type RefObject } from 'react'
+import { hasChatSelection } from './chat-selection'
 
-interface ScrollAnchor { element: HTMLElement; key: string; offset: number }
+interface ReadingPosition { key: string; offset: number }
+const readingPositions = new Map<string, ReadingPosition>()
+const RETAINED_WORKERS = 8
+const ROW = '[data-timeline-key], [data-conversation-row]'
+const LATEST_THRESHOLD = 48
+let retentionEpoch = 0
 
-/** The parent explicitly supplies its scroll surface; short layouts scroll the page. */
-export function useConversationViewport(viewportRef?: RefObject<HTMLElement>) {
+export function clearConversationViewportRetention() {
+  readingPositions.clear()
+  retentionEpoch++
+}
+
+function rowKey(row: HTMLElement) { return row.dataset.timelineKey ?? row.dataset.conversationRow! }
+function findRow(content: HTMLElement | null, key: string) {
+  return Array.from(content?.querySelectorAll<HTMLElement>(ROW) ?? []).find(row => rowKey(row) === key)
+}
+
+function visibleRow(content: HTMLElement, boundary: number) {
+  const intersects = (row: HTMLElement) => {
+    const rectangle = row.getBoundingClientRect()
+    return rectangle.height > 0 && rectangle.bottom > boundary
+  }
+  const row = Array.from(content.querySelectorAll<HTMLElement>(ROW)).find(intersects)
+  // Expanded tool disclosures have stable child rows of their own.
+  return row && (Array.from(row.querySelectorAll<HTMLElement>(ROW)).find(intersects) ?? row)
+}
+
+function isPage(element: HTMLElement) { return element === document.scrollingElement }
+function viewportTop(element: HTMLElement) { return isPage(element) ? 0 : element.getBoundingClientRect().top }
+function latestScrollTop(element: HTMLElement, content: HTMLElement) {
+  return isPage(element) ? element.scrollTop + content.getBoundingClientRect().bottom - window.innerHeight : element.scrollHeight
+}
+
+/** Owns following and reading position for one exact worker's mounted transcript. */
+export function useConversationViewport(key: string, viewportRef?: RefObject<HTMLElement>, contentRef?: RefObject<HTMLElement>, attentionRef?: RefObject<HTMLElement>) {
   const section = useRef<HTMLElement>(null)
-  const pinned = useRef(true)
-  const anchor = useRef<ScrollAnchor>()
+  const initial = useRef(readingPositions.get(key))
+  const epoch = useRef(retentionEpoch)
+  const pinned = useRef(!initial.current)
+  const readingPosition = useRef(initial.current)
+  const [reading, setReading] = useState(!pinned.current)
+  const [restoringKey, setRestoringKey] = useState(initial.current?.key)
   const [newActivity, setNewActivity] = useState(false)
+  const [positionUnavailable, setPositionUnavailable] = useState(false)
+  const hasLoaded = useRef(false)
+  const expectedScroll = useRef<number>()
+  const outgoing = useRef<{ tail: string | undefined }>()
+  const schedule = useRef<() => void>()
+
+  function content() { return contentRef?.current ?? section.current }
   function surface() {
     const element = viewportRef?.current ?? section.current
-    return element && getComputedStyle(element).overflowY === 'visible'
-      ? document.scrollingElement as HTMLElement | null : element
+    const overflow = element && getComputedStyle(element).overflowY
+    return overflow === 'visible' || overflow === 'clip' ? document.scrollingElement as HTMLElement | null : element
   }
-  function top(element: HTMLElement) {
-    return element === document.scrollingElement ? 0 : element.getBoundingClientRect().top
+  function retain(position: ReadingPosition | undefined) {
+    readingPosition.current = position
+    if (epoch.current !== retentionEpoch) return
+    readingPositions.delete(key)
+    if (position) readingPositions.set(key, position)
+    if (readingPositions.size > RETAINED_WORKERS) readingPositions.delete(readingPositions.keys().next().value!)
   }
   function preserveAnchor() {
-    const element = surface()
-    if (!element || !section.current) return
-    const boundary = top(element)
-    const row = [...section.current.querySelectorAll<HTMLElement>('[data-timeline-key]')].find(row => row.getBoundingClientRect().bottom > boundary)
-    anchor.current = row ? { element, key: row.dataset.timelineKey!, offset: row.getBoundingClientRect().top - boundary } : undefined
+    const element = surface(), transcript = content()
+    if (!element || !transcript || initial.current) return
+    const boundary = viewportTop(element)
+    const row = visibleRow(transcript, boundary)
+    if (row) retain({ key: rowKey(row), offset: row.getBoundingClientRect().top - boundary })
+  }
+  function stopFollowing() {
+    pinned.current = false
+    initial.current = undefined
+    setRestoringKey(undefined)
+    setPositionUnavailable(false)
+    setReading(true)
   }
   function revealRow(key: string) {
-    const row = [...(section.current?.querySelectorAll<HTMLElement>('[data-timeline-key]') ?? [])].find(row => row.dataset.timelineKey === key)
-    if (!row) return
-    for (let parent = row.parentElement; parent && parent !== section.current; parent = parent.parentElement) {
-      if (parent instanceof HTMLDetailsElement) parent.open = true
-    }
-    pinned.current = false
-    row.scrollIntoView({ block: 'start' })
+    const row = findRow(content(), key)
+    if (!row) return false
+    stopFollowing()
+    row.scrollIntoView?.({ block: 'start' })
+    expectedScroll.current = surface()?.scrollTop
     row.focus({ preventScroll: true })
+    preserveAnchor()
+    return true
   }
-  function restoreOrFollow() {
-    const saved = anchor.current
-    if (saved) {
-      const row = [...(section.current?.querySelectorAll<HTMLElement>('[data-timeline-key]') ?? [])].find(row => row.dataset.timelineKey === saved.key)
-      if (row) saved.element.scrollTop += row.getBoundingClientRect().top - top(saved.element) - saved.offset
-      anchor.current = undefined
-    } else if (pinned.current && !hasChatSelection(section.current)) {
-      const element = surface()
-      if (element) element.scrollTop = element.scrollHeight
-      setNewActivity(false)
-    }
+  function jumpToLatest() {
+    pinned.current = true
+    initial.current = undefined
+    retain(undefined)
+    setReading(false)
+    setNewActivity(false)
+    setRestoringKey(undefined)
+    setPositionUnavailable(false)
+    schedule.current?.()
   }
+
   useEffect(() => {
-    const element = viewportRef?.current ?? section.current
-    const observe = () => {
-      const current = surface()
-      if (!current) return
-      pinned.current = current.scrollHeight - current.clientHeight - current.scrollTop <= 48
-      if (pinned.current) setNewActivity(false)
+    const scrollport = viewportRef?.current ?? section.current
+    const transcript = content()
+    if (!scrollport || !transcript) return
+    let frame: number | undefined
+    function write(element: HTMLElement, top: number) {
+      element.scrollTop = top
+      expectedScroll.current = element.scrollTop
     }
-    element?.addEventListener('scroll', observe, { passive: true })
-    window.addEventListener('scroll', observe, { passive: true })
+    function refresh() {
+      frame = undefined
+      const element = surface()
+      if (!element) return
+      const attentionHeight = attentionRef?.current?.getBoundingClientRect().height ?? 0
+      const margin = `${attentionHeight}px`
+      if (section.current?.style.getPropertyValue('--chat-attention-height') !== margin) {
+        section.current?.style.setProperty('--chat-attention-height', margin)
+      }
+      const jumpHeight = section.current?.querySelector('.new-activity')?.getBoundingClientRect().height ?? 0
+      const jumpMargin = `${jumpHeight}px`
+      if (section.current?.style.getPropertyValue('--chat-jump-height') !== jumpMargin) {
+        section.current?.style.setProperty('--chat-jump-height', jumpMargin)
+      }
+      const tail = Array.from(transcript!.querySelectorAll<HTMLElement>('[data-conversation-row]')).at(-1)?.dataset.conversationRow
+      const selected = hasChatSelection(transcript!)
+      if (tail && outgoing.current && outgoing.current.tail !== tail && (!pinned.current || selected)) setNewActivity(true)
+      outgoing.current = { tail }
+      if (selected) return
+
+      const position = readingPosition.current
+      if (!pinned.current && position) {
+        const row = findRow(transcript!, position.key)
+        if (!row) {
+          if (hasLoaded.current) setPositionUnavailable(true)
+          return
+        }
+        const shift = row.getBoundingClientRect().top - viewportTop(element) - position.offset
+        if (Math.abs(shift) > 0.5) write(element, element.scrollTop + shift)
+        if (initial.current) {
+          initial.current = undefined
+          setRestoringKey(undefined)
+        }
+        setPositionUnavailable(false)
+      } else if (pinned.current) {
+        write(element, latestScrollTop(element, transcript!))
+        setNewActivity(false)
+      }
+    }
+    function queue() {
+      if (frame === undefined) frame = window.requestAnimationFrame(refresh)
+    }
+    const observeScroll = (event: Event) => {
+      const element = surface()
+      if (!element || (isPage(element) ? event.currentTarget !== window : event.currentTarget !== element)) return
+      if (expectedScroll.current === element.scrollTop) { expectedScroll.current = undefined; return }
+      // Switching workers can clamp the shared scrollport before history loads.
+      if (initial.current) return
+      const distance = latestScrollTop(element, transcript) - element.scrollTop
+        - (isPage(element) ? 0 : element.clientHeight)
+      pinned.current = distance <= LATEST_THRESHOLD
+      setReading(!pinned.current)
+      setPositionUnavailable(false)
+      if (pinned.current) {
+        initial.current = undefined
+        setRestoringKey(undefined)
+        setNewActivity(false)
+        retain(undefined)
+      } else preserveAnchor()
+    }
+
+    schedule.current = queue
+    queue()
+    const observer = typeof ResizeObserver === 'undefined' ? undefined : new ResizeObserver(queue)
+    observer?.observe(scrollport)
+    if (transcript !== scrollport) observer?.observe(transcript)
+    scrollport.addEventListener('scroll', observeScroll, { passive: true })
+    window.addEventListener('scroll', observeScroll, { passive: true })
+    window.addEventListener('resize', queue)
+    document.addEventListener('selectionchange', queue)
     return () => {
-      element?.removeEventListener('scroll', observe)
-      window.removeEventListener('scroll', observe)
+      if (frame !== undefined) window.cancelAnimationFrame(frame)
+      schedule.current = undefined
+      observer?.disconnect()
+      scrollport.removeEventListener('scroll', observeScroll)
+      window.removeEventListener('scroll', observeScroll)
+      window.removeEventListener('resize', queue)
+      document.removeEventListener('selectionchange', queue)
     }
-  }, [viewportRef])
-  return { section, pinned, newActivity, preserveAnchor, restoreOrFollow, revealRow,
+  }, [key, viewportRef, contentRef, attentionRef])
+
+  return { section, pinned, reading, newActivity, restoringKey, positionUnavailable, preserveAnchor, revealRow, stopFollowing, jumpToLatest,
+    refreshLayout(loaded: boolean) { hasLoaded.current = loaded; schedule.current?.() },
     notifyActivity: () => setNewActivity(true), clearActivity: () => setNewActivity(false) }
 }
 export type ConversationViewport = ReturnType<typeof useConversationViewport>
-
-export function useConversationViewportUpdates(viewport: ConversationViewport, entries: unknown, liveVersion: string) {
-  const previousLive = useRef('')
-  useChatSelection(viewport.section, entries, liveVersion)
-  useLayoutEffect(() => { viewport.restoreOrFollow() }, [entries, liveVersion])
-  useEffect(() => {
-    if (previousLive.current && previousLive.current !== liveVersion && (!viewport.pinned.current || hasChatSelection(viewport.section.current))) viewport.notifyActivity()
-    previousLive.current = liveVersion
-  }, [liveVersion])
-}

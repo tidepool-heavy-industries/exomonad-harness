@@ -1,4 +1,4 @@
-import { test, expect } from '@playwright/test'
+import { test, expect, type Locator, type Page, type APIRequestContext } from '@playwright/test'
 import type { ChatEntry, ChatTool, ChatPage } from '../src/generated/chat'
 import { snapshot, target } from './fixtures.mjs'
 import { control, openFixture, observations } from './support'
@@ -7,7 +7,7 @@ const modelOrigin = { kind: 'embedded' as const, ...target }
 const origin: ChatPage['origin'] = { run: target.run, nativeActor: '7', incarnation: '1' }
 const message = (sequence: number, text: string, id?: string): Extract<ChatEntry, { kind: 'message' }> => ({ sequence: String(sequence), kind: 'message', requestId: 'request-worker-1', position: String(sequence), hash, tool: null, providerItemId: id ?? null, inputOperation: null, item: { type: 'message', role: 'assistant', content: text, ...(id ? { id } : {}) } })
 function actorSnapshot() { const data = snapshot(); data.actors = data.actors.map((actor, index) => index === 1 ? { ...actor, outputOrigin: origin, modelHeadRequest: 'request-worker-1' } : actor); return data }
-async function openChat(page: any, request: any, entries: unknown[]) {
+async function openChat(page: Page, request: APIRequestContext, entries: unknown[]) {
   await openFixture(page, request, { snapshot: actorSnapshot(), chatEntries: entries })
   await page.goto(`/chat/root/worker?run=${target.run}&incarnation=${target.incarnation}`)
   await expect(page.getByRole('heading', { name: '/root/worker', exact: true })).toBeVisible()
@@ -49,8 +49,12 @@ test('chat groups exact issued tools while result markers keep interleaving chro
   await expect(groups.nth(0).locator('summary').first()).toContainText('Call 1')
   await expect(groups.nth(0).locator('summary').first()).not.toContainText('exact result')
   await expect(groups.nth(1).locator('summary').first()).toContainText('Result for call 1')
-  await groups.nth(0).locator('summary').first().click()
+  await expect(groups.locator('.tool-source')).toHaveCount(0)
   await groups.nth(1).locator('summary').first().click()
+  const invocation = page.locator('[data-sequence="1"]')
+  await expect(invocation).toHaveCount(0)
+  await page.getByRole('button', { name: 'Show tool activity' }).click()
+  await expect(invocation).toBeFocused()
   const activity = page.locator('.tool-activity').filter({ has: page.getByRole('heading', { name: /Compile/ }) })
   await expect(activity).toContainText('Result retained')
   await activity.getByText('Tool evidence', { exact: true }).click()
@@ -86,4 +90,90 @@ test('chat preserves the live element only for an exact issued provider occurren
   await expect(page.getByText('Published provider final', { exact: true })).toHaveCount(1)
   expect(await row!.evaluate(element => element === document.querySelector('[data-sequence="2"]'))).toBe(true)
   expect((await observations(request)).commands).toHaveLength(0)
+})
+
+async function distanceToEnd(row: Locator) {
+  return row.evaluate(element => {
+    const bottom = element.getBoundingClientRect().bottom
+    return bottom - element.closest('.worker-chat-scroll')!.getBoundingClientRect().bottom
+  })
+}
+
+test('follows the rendered end of a streaming reply before the next history poll', async ({ page, request }) => {
+  const entries = Array.from({ length: 35 }, (_, index) => message(index + 1, `Conversation entry ${index + 1}`))
+  await openChat(page, request, entries)
+  const retained = page.getByText('Conversation entry 35', { exact: true })
+  await expect(retained).toBeInViewport()
+  await control(request, 'config', { chatDelay: 8_000 })
+
+  let seq = 10
+  async function delta(text: string) {
+    await control(request, 'frame', { type: 'event', event: { seq: String(++seq), event: {
+      kind: 'model.output.delta', value: {
+        origin: modelOrigin, requestId: 'request-worker-1', itemId: 'stream', channel: 'assistant',
+        index: '0', version: String(seq), text, overflow: false,
+      },
+    } } })
+  }
+  await delta('The reply begins here.')
+  await expect(page.getByText('The reply begins here.', { exact: true })).toBeInViewport()
+  await delta(Array.from({ length: 20 }, (_, index) => `\n\nStep ${index + 1}. Continue along the footpath and cross the bridge at the marked crossing.`).join(''))
+  const last = page.getByText(/^Step 20\./)
+  await expect(last).toBeInViewport()
+  await expect.poll(() => distanceToEnd(last)).toBeLessThanOrEqual(0)
+
+  const row = page.locator('[data-sequence="15"]')
+  await row.evaluate(element => element.scrollIntoView({ block: 'start' }))
+  await expect(page.getByRole('button', { name: 'Jump to latest ↓' })).toBeVisible()
+  const selected = await row.locator('.message-content-body').evaluate(element => {
+    const range = document.createRange()
+    range.selectNodeContents(element)
+    const selection = window.getSelection()!
+    selection.removeAllRanges()
+    selection.addRange(range)
+    return selection.toString()
+  })
+  expect(selected).toContain('Conversation entry 15')
+  const offset = await row.evaluate(element => element.getBoundingClientRect().top)
+  await delta('\n\nAn unread update to the continued reply.')
+  await expect(page.getByText('An unread update to the continued reply.')).toBeAttached()
+  expect(await page.evaluate(() => window.getSelection()?.toString())).toBe(selected)
+  expect(await row.evaluate(element => element.getBoundingClientRect().top)).toBe(offset)
+  await page.evaluate(() => window.getSelection()?.removeAllRanges())
+  await page.getByRole('button', { name: 'New activity ↓' }).click()
+  await expect(page.getByText('An unread update to the continued reply.')).toBeInViewport()
+})
+
+test('restores the same reading row and offset after leaving the conversation', async ({ page, request }) => {
+  const entries = Array.from({ length: 40 }, (_, index) => message(index + 1, `Conversation entry ${index + 1}`))
+  await openChat(page, request, entries)
+  await expect(page.getByText('Conversation entry 40', { exact: true })).toBeInViewport()
+  const row = page.locator('[data-sequence="19"]')
+  const offset = () => row.evaluate(element => element.getBoundingClientRect().top - element.closest('.worker-chat-scroll')!.getBoundingClientRect().top)
+  await row.evaluate(element => {
+    const viewport = element.closest('.worker-chat-scroll')!
+    viewport.scrollTop += element.getBoundingClientRect().top - viewport.getBoundingClientRect().top + 15
+  })
+  await expect(page.getByRole('button', { name: 'Jump to latest ↓' })).toBeVisible()
+  const originalOffset = await offset()
+  expect(originalOffset).toBeLessThan(-10)
+  await page.getByRole('navigation', { name: 'Views' }).getByRole('link', { name: 'Timeline', exact: true }).click()
+  await expect(page.getByRole('heading', { name: 'Timeline', exact: true })).toBeVisible()
+  await control(request, 'config', { chatEntries: [...entries, message(41, 'New activity while looking at Timeline')] })
+  await page.goBack()
+  await expect(row).toBeInViewport()
+  await expect.poll(async () => Math.abs(await offset() - originalOffset)).toBeLessThan(1)
+  await expect(page.getByText('New activity while looking at Timeline')).not.toBeInViewport()
+
+  const switcher = page.getByRole('button', { name: /^Worker:/ })
+  const workers = page.getByRole('complementary', { name: 'Workers' })
+  async function select(name: string) {
+    if (await switcher.getAttribute('aria-expanded') !== 'true') await switcher.click()
+    await workers.getByRole('link', { name, exact: true }).click()
+  }
+  await select('/root')
+  await expect(page.getByRole('heading', { name: '/root', exact: true })).toBeVisible()
+  await select('/root/worker')
+  await expect(row).toBeInViewport()
+  await expect.poll(async () => Math.abs(await offset() - originalOffset)).toBeLessThan(1)
 })
