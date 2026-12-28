@@ -18,9 +18,9 @@ const envelope = '9007199254740993'
 const input: BrowserCommandRecord = { hostRun: 'run', authority: 'status', state: 'input_admitted', envelopeId: envelope,
   submission: { operation_id: operationId, command: { action: 'input', target, text: 'Equal text' } },
   inputObservation: { state: 'included', request: 'head' } }
-const response = (entries: ChatEntry[]): Response => ({ ok: true, status: 200,
-  text: async () => JSON.stringify({ origin, cutoverSequence: '0', legacyHistory: false, nextAfter: null, previousBefore: null, entries } satisfies ChatPage),
-}) as Response
+const response = (entries: ChatEntry[]) => Response.json({
+  origin, cutoverSequence: '0', legacyHistory: false, nextAfter: null, previousBefore: null, entries,
+} satisfies ChatPage)
 const entry = (sequence: string, reference: NonNullable<Extract<ChatEntry, { kind: 'message' }>['inputOperation']>): Extract<ChatEntry, { kind: 'message' }> => ({
   kind: 'message', sequence, requestId: 'head', position: sequence, hash: 'a'.repeat(64), tool: null, providerItemId: null, inputOperation: reference,
   item: { type: 'message', role: 'user', content: 'Equal text' },

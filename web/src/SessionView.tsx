@@ -1,4 +1,4 @@
-import { useId, useState, type FormEvent, type ReactNode } from 'react'
+import type { FormEvent, ReactNode } from 'react'
 import type { AuthenticationMode } from './session-api'
 import type { TransportPhase } from './client-contract'
 import './SessionView.css'
@@ -31,17 +31,26 @@ export function SessionScreen({ authentication, authenticationAvailable, authent
   )
 }
 
+const sessionOptionsId = 'session-options'
+
 export function SessionBar({ authentication, transportPhase, checking, signOut, checkSession, failure, children }: { authentication?: AuthenticationMode; transportPhase: TransportPhase; checking: boolean; signOut: () => Promise<void>; checkSession: () => Promise<void>; failure: string; children?: ReactNode }) {
-  const [optionsOpen, setOptionsOpen] = useState(false)
-  const optionsId = useId()
   return <>
     <section className="session-bar" aria-label="Browser session">
-      <span role="status"><span className="session-authentication">Session authenticated{authentication === 'tailscale' ? ' · Tailscale' : authentication === 'disabled' ? ' · No browser authentication' : ''} · </span>{transportPhase === 'ready' ? 'Connected' : transportPhase}</span>
-      <button className="session-toggle" type="button" aria-expanded={optionsOpen} aria-controls={optionsId} onClick={() => setOptionsOpen(!optionsOpen)}>Session options</button>
-      <div id={optionsId} className={`session-actions${optionsOpen ? ' is-open' : ''}`}>
-      {children}
-      {authentication === 'secret' && <button type="button" onClick={() => void signOut()} disabled={checking}>Sign out</button>}
-      <button type="button" onClick={() => void checkSession()} disabled={checking}>Recheck session</button>
+      <span role="status" className="session-connection" data-online={transportPhase === 'ready'}>
+        <span>{transportPhase === 'ready' ? 'Connected' : transportPhase}</span>
+      </span>
+      <button type="button" aria-label="Session options" {...{ popovertarget: sessionOptionsId }}>Session</button>
+      <div id={sessionOptionsId} {...{ popover: 'auto' }} className="options-panel session-actions">
+        <div className="toolbar"><strong>Session</strong>
+          <button type="button" {...{ popovertarget: sessionOptionsId, popovertargetaction: 'hide' }}>Close</button>
+        </div>
+        <p className="hint">Session authenticated{authentication === 'tailscale' ? ' · Tailscale' : authentication === 'disabled' ? ' · No browser authentication' : ''}</p>
+        {children}
+        <div className="session-buttons">
+          <button type="button" onClick={() => void checkSession()} disabled={checking}>Recheck session</button>
+          {authentication === 'secret' && <button type="button" onClick={() => void signOut()} disabled={checking}>Sign out</button>}
+        </div>
+        <p className="hint">Go to a view with <kbd>g</kbd> followed by its shortcut. Tree (t), Chat or Command (c), Timeline (l), Inbox (i).</p>
       </div>
     </section>
     {failure && <p className="session-error" role="alert">{failure}</p>}

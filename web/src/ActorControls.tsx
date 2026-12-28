@@ -1,5 +1,6 @@
 import { useLayoutEffect, useRef, useState, type FormEvent } from 'react'
 import RecoveryControls from './RecoveryControls'
+import { InputDeliveryActions } from './InputDeliveryActions'
 import { continuationRefusal, currentRecoveryBlock } from './recovery'
 import { MessageContent, MessagePresentation } from './MessagePresentation'
 import { actorIdentityKey, type HostCommand } from './protocol'
@@ -19,13 +20,17 @@ function actorControls(data: HarnessViewModel, route: RouteState, unavailable: b
 export function OutgoingInputs({ records }: { records: readonly BrowserCommandRecord[] }) {
   const inputs = records.filter(record => record.submission.command.action === 'input' && !inputIsIncluded(record));
   return inputs.length ? <section className="outgoing-inputs" aria-label="Outgoing messages"><div role="list">
-    {inputs.map(record => <div key={operationKey(record)} data-local-operation-id={record.submission.operation_id}>
+    {inputs.map(record => <div key={operationKey(record)} data-conversation-row={operationKey(record)} data-local-operation-id={record.submission.operation_id}>
       <MessagePresentation kind="human" title="You" status={inputStatus(record)} details={<>
         <p className="mono">Operation {record.submission.operation_id} · envelope {record.envelopeId ?? 'unobserved'}</p>
         <p className="mono">{record.submission.command.target.actor} · run {record.hostRun} · incarnation {record.submission.command.target.incarnation}</p>
+        <p>Socket send: {record.send ?? 'unknown'}</p>
+        {record.lookup && <p>{record.lookup.reason}</p>}
+        {record.localRefusal && <p>{record.localRefusal.reason}</p>}
         {record.receipt && <p>{receiptText(record.receipt).title}: {receiptText(record.receipt).detail}</p>}
       </>}>
         <MessageContent text={record.submission.command.action === 'input' ? record.submission.command.text : ''} label="outgoing message" format="plain" />
+        <InputDeliveryActions record={record} />
       </MessagePresentation>
     </div>)}
   </div></section> : null;
@@ -45,6 +50,14 @@ export function ActorComposer({ data, route, unavailable, ready, onHostCommand, 
     if (compactChanged.current) (compact ? reopen.current : messageInput.current)?.focus({ preventScroll: true });
   }, [compact]);
   function setReadingMode(value: boolean) { compactChanged.current = true; setCompact(value); }
+  const lastEdit = useRef(draft.focusRequested);
+  useLayoutEffect(() => {
+    if (draft.focusRequested && draft.focusRequested !== lastEdit.current) {
+      lastEdit.current = draft.focusRequested;
+      setReadingMode(false);
+      messageInput.current?.focus();
+    }
+  }, [draft.focusRequested]);
   const interrupt = () => {
     if (target && actor?.activeRound) send({ action: 'interrupt', target, expected_round: actor.activeRound });
   };
@@ -62,9 +75,9 @@ export function ActorComposer({ data, route, unavailable, ready, onHostCommand, 
   };
   const block = actor ? currentRecoveryBlock(actor) : undefined;
   const sendInput = () => { if (target && enabled && draft.text.trim()) send({ action: 'input', target, text: draft.text }); };
-  return <section className={`host-controls worker-chat-composer${draft.text ? ' has-draft' : ''}${compact ? ' is-compact' : ''}`} aria-label="Message composer">
+  return <section className={`host-controls worker-chat-composer${compact ? ' is-compact' : ''}`} aria-label="Message composer">
     {target && block && <RecoveryControls target={target} block={block} ready={enabled} submit={onHostCommand} retry={onRetry} continuationFailure={continuationRefusal(target, block, operations)} onResult={result => setFeedback({ input: false, text: result.kind === 'blocked' ? result.reason : '' })} operations={operations} />}
-    {actor?.inference && !block && <div className="composer-state">
+    {actor?.inference && actor.inference.state !== 'idle' && !block && <div className="composer-state">
       <p role="status">{!['running', 'waiting'].includes(actor.lifecycle) ? `Read-only · ${actor.lifecycle}`
         : actor.inference.state === 'blocked' ? 'Response interrupted'
         : actor.inference.state === 'auto_retry' ? `Retrying response · attempt ${actor.inference.attempt} of ${actor.inference.maximum} after ${actor.inference.delayMs / 1000}s`
@@ -83,9 +96,8 @@ export function ActorComposer({ data, route, unavailable, ready, onHostCommand, 
       <div className="composer-heading">
         <label id="actor-message-label" htmlFor="actor-message">Message {target ? <span className="mono">{target.actor}</span> : 'to selected actor'}</label>
         <button className="composer-collapse" type="button" aria-expanded={!compact} aria-controls="actor-composer-body" onClick={() => setReadingMode(true)}>Read conversation</button>
-        {target && <details className="composer-identity"><summary>Identity</summary><p>Run {target.run} · incarnation {target.incarnation}</p></details>}
       </div>
-      <textarea ref={messageInput} id="actor-message" rows={1} value={draft.text} onChange={event => draft.setText(event.target.value)}
+      <textarea ref={messageInput} id="actor-message" rows={1} placeholder={target ? `Message ${target.actor}` : 'Choose a worker to send a message'} value={draft.text} onChange={event => draft.setText(event.target.value)}
         disabled={!target || !actor || unavailable || !['running', 'waiting'].includes(actor.lifecycle)}
         aria-describedby="actor-message-hint" onCompositionStart={() => { composing.current = true; }}
         onCompositionEnd={() => { composing.current = false; }} onKeyDown={event => {
@@ -96,10 +108,10 @@ export function ActorComposer({ data, route, unavailable, ready, onHostCommand, 
         }} />
     </div>
       <div className="composer-toolbar">
-        <span className="hint" id="actor-message-hint">Enter for a new line · Ctrl/Cmd+Enter to send</span>
+        <span className="hint" id="actor-message-hint">Ctrl/Cmd + Enter to send</span>
         <div className="host-actions">
-          <button className="composer-send" disabled={!enabled || !draft.text.trim()}>Send input</button>
           <button type="button" aria-describedby="actor-message-label" disabled={!enabled || !actor?.activeRound} onClick={interrupt}>Interrupt</button>
+          <button className="composer-send" disabled={!enabled || !draft.text.trim()} aria-label="Send input">Send</button>
         </div>
       </div>
     </form>

@@ -5,7 +5,7 @@ import HostOperations from './HostOperations'
 import TimelineView from './TimelineView'
 import ConversationTreeView from './ConversationTreeView'
 import InboxView from './InboxView'
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import NodeWindow from './NodeWindow';
 import WorkerChat from './WorkerChat';
 import ActiveWorkerTree from './ActiveWorkerTree';
@@ -17,6 +17,7 @@ import type { Screen, Selection, SubmitHostCommand, RetryHostCommand, SubmitDemo
 import { createViewSelector, orderConversationTree, pageRows, resolveSelection, needsActivityClock } from './selectors';
 import { handleNavigationClick, routeUrl, useRoute } from './navigation';
 export type AppProps = {
+  sessionBar?: ReactNode;
   data: HarnessViewModel;
   onHostCommand?: SubmitHostCommand;
   onDemoCommand?: SubmitDemoCommand;
@@ -33,7 +34,7 @@ const sameSelection = (left: Selection, right: Selection) => JSON.stringify(left
 const emptyCommands: readonly BrowserCommandRecord[] = [];
 const emptyTimeline: HarnessViewModel['timeline'] = [];
 const emptyInbox: HarnessViewModel['inbox'] = [];
-export default function App({ data, onHostCommand, onDemoCommand, onRetry, transportPhase = 'ready', pendingCommands = emptyCommands, acceptedCommandIds = [], demoFeedback, onAuthExpired }: AppProps) {
+export default function App({ sessionBar, data, onHostCommand, onDemoCommand, onRetry, transportPhase = 'ready', pendingCommands = emptyCommands, acceptedCommandIds = [], demoFeedback, onAuthExpired }: AppProps) {
   const { route, issue, navigate } = useRoute();
   const resolved = useMemo(() => resolveSelection(data, route.selection), [data.actors, data.nodes, route.selection]);
   const embedded = data.hostRun !== undefined;
@@ -187,13 +188,13 @@ export default function App({ data, onHostCommand, onDemoCommand, onRetry, trans
   return <div className={`harness${route.screen === 'chat' ? ' is-chat' : ''}`}>
     <a className="skip-link" href="#main-content">Skip to content</a>
     <header className="top">
-      <span className="brand">Harness <span className="hint">/ operator</span>
-      </span>
+      <span className="brand">Harness</span>
       <nav className="tabs" aria-label="Views">
         {screens.map(screen => <a className="tab" key={screen} href={routeUrl({ ...route, screen }, new URL(window.location.href)).toString()} aria-current={route.screen === screen ? 'page' : undefined} onClick={event => handleNavigationClick(event, () => navigate({ ...route, screen }))}>
           {screenNames[screen]}
         </a>)}
       </nav>
+      {sessionBar}
     </header>
     {transportPhase !== 'ready' && <p className="snapshot-status" role="status">{route.screen === 'chat' ? 'Host unavailable · ' : ''}Showing last snapshot · {transportPhase}; controls await a fresh snapshot.</p>}
     {route.screen !== 'chat' && <section className="selection-context" aria-label="Selected context">
@@ -208,13 +209,9 @@ export default function App({ data, onHostCommand, onDemoCommand, onRetry, trans
       </p>}{resolved.missing && <p className="error" role="status">The selected actor or conversation is unavailable. The exact selection remains preserved; choose a new context explicitly.</p>}{resolved.actor?.kind === 'workflow' && !resolved.conversationId && <p role="status">Workflow actor model history is unavailable.</p>}
     </section>}
     <main id="main-content" tabIndex={-1}>
-      <div className="toolbar">
-        <h1 ref={heading} tabIndex={-1}>
-          {screenNames[route.screen]}
-        </h1>
-        <span className="hint">Keyboard: g then t / l / i / c
-        </span>
-      </div>
+      <h1 className={route.screen === 'chat' ? 'visually-hidden' : 'screen-heading'} ref={heading} tabIndex={-1}>
+        {screenNames[route.screen]}
+      </h1>
       {!screens.includes(route.screen) ? <Empty>This view is unavailable in this host mode. Choose a view above.</Empty> : <>
         {((route.screen === 'tree' && !embedded) || ['timeline', 'inbox'].includes(route.screen)) && <div className="toolbar">
           <label>Search <input type="search" value={search} onChange={event => { setSearch(event.target.value); setPage(0); setActorPage(0); }} />

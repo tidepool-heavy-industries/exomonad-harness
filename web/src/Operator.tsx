@@ -370,15 +370,13 @@ export function Operator() {
 
   const roots = [...state.actors.values()].filter(actor => actor.identity.run === state.hostRun && actor.parent === null)
   const rootTarget = roots.length === 1 ? roots[0]!.identity : undefined
-  return <>
-    <SessionBar {...{ authentication, transportPhase, checking, signOut, checkSession, failure }}>
-      {snapshotLoaded && state.accountSelection && <AccountSelector key={state.hostRun} selection={state.accountSelection} target={rootTarget}
-        ready={transportPhase === 'ready'} submit={submitHostCommand} retry={retryHostCommand} operations={pendingCommands} onAuthExpired={onAuthExpired} />}
-    </SessionBar>
-    {snapshotLoaded
-      ? <App data={project(state)} onHostCommand={submitHostCommand} onDemoCommand={submitDemoCommand}
-        onRetry={retryHostCommand} transportPhase={transportPhase} pendingCommands={pendingCommands}
-        acceptedCommandIds={acceptedCommandIds} demoFeedback={demoFeedback} onAuthExpired={onAuthExpired} />
-      : <main aria-busy="true"><p role="status">Loading authoritative harness snapshot…</p></main>}
-  </>
+  const sessionBar = <SessionBar {...{ authentication, transportPhase, checking, signOut, checkSession, failure }}>
+    {snapshotLoaded && state.accountSelection && <AccountSelector key={state.hostRun} selection={state.accountSelection} target={rootTarget}
+      ready={transportPhase === 'ready'} submit={submitHostCommand} retry={retryHostCommand} operations={pendingCommands} onAuthExpired={onAuthExpired} />}
+  </SessionBar>
+  return snapshotLoaded
+    ? <App sessionBar={sessionBar} data={project(state)} onHostCommand={submitHostCommand} onDemoCommand={submitDemoCommand}
+      onRetry={retryHostCommand} transportPhase={transportPhase} pendingCommands={pendingCommands}
+      acceptedCommandIds={acceptedCommandIds} demoFeedback={demoFeedback} onAuthExpired={onAuthExpired} />
+    : <>{sessionBar}<main aria-busy="true"><p role="status">Loading authoritative harness snapshot…</p></main></>
 }

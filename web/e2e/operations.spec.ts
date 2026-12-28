@@ -26,7 +26,7 @@ test('URL Back/reload preserves exact selection and per-tab draft; shortcuts res
   await expect(page.getByRole('heading',{name:'Chat',exact:true})).toBeVisible()
   await expect(composer(page)).toHaveValue(draft)
   expect(new URL(page.url()).searchParams.get('incarnation')).toBe(target.incarnation)
-  await page.getByRole('heading',{name:'Chat',exact:true}).click()
+  await page.getByRole('region', { name: 'Worker conversation' }).focus()
   await page.keyboard.press('g'); await page.keyboard.press('l')
   await expect(page.getByRole('heading',{name:'Timeline',exact:true})).toBeFocused()
   const inspect=page.getByRole('button',{name:'Inspect history',exact:true}).first()
@@ -68,6 +68,7 @@ test('transport reconnect is observational, preserves draft and gates sends on a
   await send(page).click()
   await expect.poll(async()=> (await observations(request)).commands.length).toBe(1)
   const first=(await observations(request)).commands[0]
+  await page.getByRole('button', { name: 'Conversation options' }).click()
   await page.locator('summary').filter({hasText:/^Host operations$/}).click()
   const retained=page.locator(`[data-operation-id="${first.operation_id}"]`)
   await expect(retained).toContainText(target.actor)
@@ -144,6 +145,7 @@ for(const outcome of ['admitted','refused','unconfirmed','control_requested'] as
     else { await composer(page).fill('Explicit receipt fixture'); await send(page).click() }
     await expect.poll(async()=> (await observations(request)).commands.length).toBe(1)
     const command=(await observations(request)).commands[0]
+    await page.getByRole('button', { name: 'Conversation options' }).click()
     await page.locator('summary').filter({hasText:/^Host operations$/}).click()
     const row=page.locator(`[data-operation-id="${command.operation_id}"]`)
     await expect(row).toContainText(outcome==='admitted'?'input_admitted':outcome)
@@ -161,6 +163,7 @@ test('explicit sign out clears unsubmitted drafts while observational reload doe
   await composer(page).fill('Only deliberate signout clears this')
   await page.reload()
   await expect(composer(page)).toHaveValue('Only deliberate signout clears this')
+  await page.getByRole('button', { name: 'Session options' }).click()
   await page.getByRole('button',{name:'Sign out',exact:true}).click()
   await expect(page.getByRole('heading',{name:'Operator sign in'})).toBeVisible()
   await control(request,'config',{authenticated:true})
@@ -182,6 +185,7 @@ test('unsupported receipt outcome remains a protocol error and cannot settle or 
   await control(request,'frame',{type:'event',event:{seq:'11',event:{kind:'command.receipt',value:{commandId:command.operation_id,target:command.command.target,outcome:'future_unrecognized_outcome',reason:'Unsupported fixture outcome'}}}})
   await expect(send(page)).toBeDisabled()
   await expect.poll(async()=> (await observations(request)).snapshotRequests).toBe(1)
+  await page.getByRole('button', { name: 'Conversation options' }).click()
   await page.locator('summary').filter({hasText:/^Host operations$/}).click()
     const row=page.locator(`[data-operation-id="${command.operation_id}"]`)
   await expect(row).not.toContainText('refused')

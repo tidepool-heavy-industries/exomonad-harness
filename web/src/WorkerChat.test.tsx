@@ -233,6 +233,7 @@ describe('exact worker Chat', () => {
     expect(within(list).getByText('Page 2 of 3')).toBeVisible()
     const selectedLink = within(list).getByRole('link', { name: selected.name })
     expect(selectedLink).toHaveAttribute('aria-current', 'page')
+    expect(selectedLink).toHaveFocus()
     expect(navigate).not.toHaveBeenCalled()
     expect(readHistoryPage).not.toHaveBeenCalled()
   })

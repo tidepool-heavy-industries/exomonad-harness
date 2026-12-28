@@ -42,6 +42,7 @@ for (const width of [1280, 390]) {
     await expect.poll(async () => (await observations(request)).commands.length).toBe(2)
     await expect(page.getByLabel('outgoing message', { exact: true })).toHaveText(text)
     await expect(page.getByLabel('Conversation entries').getByText(text, { exact: true })).toHaveCount(1)
+    await page.getByRole('button', { name: 'Conversation options' }).click()
     await page.locator('summary').filter({ hasText: /^Host operations$/ }).click()
     await expect(page.getByRole('region', { name: 'Retained browser operations' })).toContainText('Input included · request request-worker-1')
     await captureViewport(page, info, `distinct-identical-text-still-pending-${width}`)

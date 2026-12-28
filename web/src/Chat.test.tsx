@@ -25,6 +25,18 @@ beforeEach(() => {
 })
 afterEach(() => { vi.clearAllMocks(); clearDrafts(); clearWorkerChatRetention() })
 describe('embedded actor chat', () => {
+  it('keeps operator controls and identity out of the reading surface', async () => {
+    render(<App data={data} />)
+    const reading = screen.getByRole('region', { name: 'Worker conversation' })
+    await within(reading).findByText('Latest answer')
+    expect(reading).not.toHaveTextContent(/Host operations|Actor controls|incarnation original/)
+    const options = screen.getByRole('button', { name: 'Conversation options' })
+    const panel = document.getElementById(options.getAttribute('popovertarget')!)!
+    expect(panel).toHaveAttribute('popover', 'auto')
+    expect(panel).toHaveTextContent('Host operations')
+    expect(panel).toHaveTextContent('incarnation original')
+  })
+
   it('renders the failed request wire diagnostic separately and admits a new reply without changing retained history', async () => {
     const failure = { kind: 'http' as const, status: 400, diagnostic: { code: 'invalid_parameter', error_type: 'invalid_request_error', param: 'tools[0]', message: '<b>Tool schema rejected</b>' } }
     const snapshot: Snapshot = { seq: '1', hostRun: 'run', actors: [{ identity: target, parent: null, kind: 'model', lifecycle: 'running', modelConversation: 'root-conv' }], conversations: [{ parentId: null, forkSourceRequestId: null, id: 'root-conv', path: '/root', state: 'idle' }], requests: [

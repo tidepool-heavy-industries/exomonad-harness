@@ -45,7 +45,7 @@ export default function RecoveryControls({ target, block, ready, submit, onResul
     <div className="response-interrupted-heading"><h3>{heading}</h3>
       <button type="button" disabled={!ready || !submit || !!pendingVisible || (submitted && !pendingExact) || (!!pendingExact && !retry) || continuationFailure === 'uncertain_effects'} onClick={() => resume('exact')}>{preparation ? 'Retry after correction' : 'Retry'}</button></div>
     {preparation && <p>The provider request could not be prepared locally. No provider request was sent. Correct the context, provider selection, or software before retrying. Your messages remain queued.</p>}
-    {diagnostic?.code === 'subscription_sharing_usage_limit_exceeded' && <p>The provider reports that the account’s subscription sharing usage limit was reached. Select another saved model account, then retry.</p>}
+    {diagnostic?.code === 'subscription_sharing_usage_limit_exceeded' && <p>Account sharing limit reached. Select another saved model account in Session, then retry.</p>}
 
     <details><summary>Details</summary>
       <p>Reason: {block.reason.kind.replaceAll('_', ' ')}</p>
