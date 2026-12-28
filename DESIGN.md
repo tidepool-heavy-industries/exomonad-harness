@@ -117,7 +117,7 @@ Prose measure is capped through the existing `--prose-measure` (72ch). Fenced co
 
 ## Layout
 
-The general application uses a centered container capped at 1200px; chat expands to 1440px. Desktop worker navigation occupies a 13–17rem column beside conversation, separated by a 24px gap. At 700px and below, chat becomes one column with a worker switcher and optional compact composer. General rows adapt at 600px; actor metadata expands at 1000px. At viewport heights of 600px or less, chat permits page scrolling rather than squeezing the transcript behind its composer. Coarse-pointer chat controls have a 44px minimum height.
+The general application uses a centered container capped at 1200px; chat expands to 1440px. Desktop worker navigation occupies a collapsible 15–19rem column beside the conversation. The gap scales with window width. At 700px and below, chat becomes one column with a worker switcher and optional compact composer. General rows adapt at 600px. At viewport heights of 600px or less, chat permits page scrolling rather than squeezing the transcript behind its composer. Coarse-pointer chat controls have a 44px minimum height.
 
 Spacing is primarily 4, 8, 12, 16, and 24px. Mounted forms reduce their padding to 12px on narrow screens. Reading, selection, drafts, disclosures, and intentional focus remain product requirements.
 
@@ -145,7 +145,7 @@ Tool containers retain panel fill and 6px corners; source blocks use canvas fill
 
 ### Navigation
 
-Current tabs use an accent underline and semibold weight. Selected worker rows use panel fill; the current worker link gains weight and a thicker text underline. Narrow chat navigation uses the existing worker switcher. No new navigation component or generic chip system is introduced.
+Current tabs use an accent underline and semibold weight. Selected worker rows use panel fill and a semibold accent link. The worker switcher opens the list over narrow conversations. Session settings and actor controls live in separate popovers. Keep both outside the transcript so reading position and composer placement stay steady.
 
 ## Do's and Don'ts
 

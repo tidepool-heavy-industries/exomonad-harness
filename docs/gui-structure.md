@@ -1,8 +1,9 @@
 # GUI ownership and review
 
-This pass preserves the Solarized Dark direction in `gui-usability-brief.md`.
-The conversation remains the primary workspace. Code and results are visible;
-publication identifiers and diagnostic payloads stay accessible through disclosure.
+[Live Patina](../DESIGN.md) sets the visual system. The reading area contains
+the conversation, live output, forms and outgoing messages. Keep interruptions
+and recovery actions next to the composer. Session and conversation options
+use native popovers so opening them leaves the reading area in place.
 
 ## Ownership
 
