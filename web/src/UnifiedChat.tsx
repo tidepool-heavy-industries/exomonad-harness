@@ -85,7 +85,7 @@ function UnifiedChatView({ viewportRef, contentRef, viewportKey, origin, request
     target?.focus({ preventScroll: true })
     viewport.preserveAnchor()
   }
-  const previousLive = useRef(noOutput)
+  const previousLive = useRef(scopedOutput)
   useChatSelection(section, entries, scopedOutput)
   useLayoutEffect(() => {
     if (previousLive.current !== scopedOutput && scopedOutput.length && (!pinned.current || hasChatSelection(section.current))) viewport.notifyActivity()

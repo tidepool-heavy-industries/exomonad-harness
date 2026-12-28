@@ -30,10 +30,6 @@ function visibleRow(content: HTMLElement, boundary: number) {
 
 function isPage(element: HTMLElement) { return element === document.scrollingElement }
 function viewportTop(element: HTMLElement) { return isPage(element) ? 0 : element.getBoundingClientRect().top }
-function latestScrollTop(element: HTMLElement, content: HTMLElement) {
-  return isPage(element) ? element.scrollTop + content.getBoundingClientRect().bottom - window.innerHeight : element.scrollHeight
-}
-
 /** Owns following and reading position for one exact worker's mounted transcript. */
 export function useConversationViewport(key: string, viewportRef?: RefObject<HTMLElement>, contentRef?: RefObject<HTMLElement>, attentionRef?: RefObject<HTMLElement>) {
   const section = useRef<HTMLElement>(null)
@@ -133,7 +129,13 @@ export function useConversationViewport(key: string, viewportRef?: RefObject<HTM
       if (!pinned.current && position) {
         const row = findRow(transcript!, position.key)
         if (!row) {
-          if (hasLoaded.current) setPositionUnavailable(true)
+          if (hasLoaded.current) {
+            // The saved row may be outside this page. Let the next scroll
+            // establish a new anchor even if the reader never loads older rows.
+            initial.current = undefined
+            setRestoringKey(undefined)
+            setPositionUnavailable(true)
+          }
           return
         }
         const shift = row.getBoundingClientRect().top - viewportTop(element) - position.offset
@@ -144,7 +146,7 @@ export function useConversationViewport(key: string, viewportRef?: RefObject<HTM
         }
         setPositionUnavailable(false)
       } else if (pinned.current) {
-        write(element, latestScrollTop(element, transcript!))
+        write(element, element.scrollHeight)
         explicitJump.current = false
         setNewActivity(false)
       }
@@ -159,8 +161,7 @@ export function useConversationViewport(key: string, viewportRef?: RefObject<HTM
       // The browser can scroll while focusing the jump action or switching
       // workers. Let the caller's explicit target settle first.
       if (explicitJump.current || initial.current) return
-      const distance = latestScrollTop(element, transcript) - element.scrollTop
-        - (isPage(element) ? 0 : element.clientHeight)
+      const distance = element.scrollHeight - element.scrollTop - element.clientHeight
       pinned.current = distance <= LATEST_THRESHOLD
       setReading(!pinned.current)
       setPositionUnavailable(false)
