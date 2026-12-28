@@ -42,6 +42,14 @@ it('keeps unrelated code arguments and malformed Haskell envelopes visible witho
   expect(screen.getByLabelText('Arguments item 7').textContent).toBe('{"code":')
 })
 
+it('shows ambiguous Haskell envelopes as written', () => {
+  const args = { source: 'pure "new"', code: 'pure "legacy"' }
+  const { container } = render(<HistoryItem entry={entry({ type: 'function_call', name: 'haskell_sync', call_id: 'cell', arguments: args })} />)
+  expect(container.querySelector('code.language-haskell')).toBeNull()
+  expect(screen.getByLabelText('Arguments JSON item 7')).toHaveTextContent('"source"')
+  expect(screen.getByLabelText('Arguments JSON item 7')).toHaveTextContent('"code"')
+})
+
 function showRaw() {
   fireEvent.click(screen.getByText('Message details'))
   fireEvent.click(screen.getByRole('button', { name: 'Show Raw item 7' }))

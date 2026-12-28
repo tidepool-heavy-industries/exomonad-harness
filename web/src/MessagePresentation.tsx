@@ -17,25 +17,28 @@ export interface MessagePresentationProps {
   readonly details?: ReactNode
   readonly listItem?: boolean
   readonly collapsed?: boolean
+  readonly quietTitle?: boolean
 }
 
 /** Content identity and lifecycle remain the caller's responsibility. */
-export function MessagePresentation({ kind, title, children, status, details, listItem = true, collapsed = false }: MessagePresentationProps) {
-  const heading = <h3>{title}</h3>
+export function MessagePresentation({ kind, title, children, status, details, listItem = true, collapsed = false, quietTitle = false }: MessagePresentationProps) {
+  const state = status && <span className="chat-message-status">{status}</span>
   const Element = listItem ? 'div' : 'article'
   return <Element role={listItem ? 'listitem' : undefined} className={`chat-message chat-message-${kind}`}>
     {collapsed ? <PresentationDetails memoryKey={`fold:${kind}`} className="chat-message-fold"
-      summary={<span className="chat-message-header">{heading}{status && <span className="chat-message-status">{status}</span>}</span>}>
+      summary={<h3>{title}{state}</h3>}>
       <div className="chat-message-body">{children}</div>
     </PresentationDetails> : <>
-      <header className="chat-message-header">{heading}{status && <span className="chat-message-status">{status}</span>}</header>
+      <header className={quietTitle && !status ? 'visually-hidden' : 'chat-message-header'}>
+        <h3 className={quietTitle && status ? 'visually-hidden' : undefined}>{title}</h3>{state}
+      </header>
       <div className="chat-message-body">{children}</div>
     </>}
     {details && <PresentationDetails memoryKey="evidence" className="chat-message-details" summary="Message details">{details}</PresentationDetails>}
   </Element>
 }
 
-function CopyButton({ text, label, children }: { readonly text: string; readonly label: string; readonly children: ReactNode }) {
+function CopyButton({ text, label }: { readonly text: string; readonly label: string }) {
   const [result, setResult] = useState<{ text: string; state: 'copied' | 'failed' }>()
   async function copy() {
     try {
@@ -47,8 +50,14 @@ function CopyButton({ text, label, children }: { readonly text: string; readonly
   }
   const state = result?.text === text ? result.state : undefined
   return <>
-    <button type="button" aria-label={label} onClick={() => void copy()}>{state === 'copied' ? 'Copied' : children}</button>
-    {state === 'copied' && <span className="message-copy-status" role="status">Copied to clipboard.</span>}
+    <button className="message-copy" type="button" aria-label={label} onClick={() => void copy()}>
+      <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+        {state === 'copied' ? <path d="m4.5 10 3.5 3.5 7.5-7.5" />
+          : <><rect x="7" y="7" width="9" height="9" rx="1.5" /><path d="M5 12H4.5A1.5 1.5 0 0 1 3 10.5v-6A1.5 1.5 0 0 1 4.5 3h6A1.5 1.5 0 0 1 12 4.5V5" /></>}
+      </svg>
+      {state === 'copied' ? 'Copied' : 'Copy'}
+    </button>
+    {state === 'copied' && <span className="visually-hidden" role="status">Copied to clipboard.</span>}
     {state === 'failed' && <span className="message-copy-status" role="status">Copy unavailable. Select the text to copy.</span>}
   </>
 }
@@ -61,13 +70,14 @@ export interface MessageContentProps {
   readonly format?: 'markdown' | 'plain'
   readonly streaming?: boolean
   readonly language?: CodeLanguage
+  readonly showLanguage?: boolean
   readonly copy?: boolean
   readonly bounded?: boolean
   readonly memoryKey?: string
 }
 
-function CodeBlock({ children, text, copyText = text, label, memoryKey, copy = true, bounded = true, sourceLabel }: {
-  children: ReactNode; text: string; copyText?: string; label: string; memoryKey: string; copy?: boolean; bounded?: boolean; sourceLabel?: string
+function CodeBlock({ children, text, copyText = text, label, memoryKey, copy = true, bounded = true, sourceLabel, caption }: {
+  children: ReactNode; text: string; copyText?: string; label: string; memoryKey: string; copy?: boolean; bounded?: boolean; sourceLabel?: string; caption?: string
 }) {
   const [expanded, setExpanded] = usePresentationChoice(memoryKey)
   const [overflowing, setOverflowing] = useState(expanded)
@@ -81,11 +91,15 @@ function CodeBlock({ children, text, copyText = text, label, memoryKey, copy = t
     if (pre.current) observer?.observe(pre.current)
     return () => observer?.disconnect()
   }, [text, expanded, bounded])
+  const canExpand = bounded && overflowing
   return <div className="message-code-block">
-    <div className="message-code-actions">
-      {bounded && overflowing && <button type="button" aria-expanded={expanded} aria-controls={id} onClick={() => setExpanded(!expanded)}>{expanded ? 'Collapse' : 'Expand'} {sourceLabel ?? 'code'}</button>}
-      {copy && <CopyButton text={copyText} label={sourceLabel ? `Copy ${sourceLabel}` : `Copy code from ${label}`}>Copy code</CopyButton>}
-    </div>
+    {(caption || canExpand || copy) && <div className="message-code-bar">
+      {caption && <span className="message-code-caption">{caption}</span>}
+      {(canExpand || copy) && <div className="message-code-actions">
+        {canExpand && <button type="button" aria-expanded={expanded} aria-controls={id} onClick={() => setExpanded(!expanded)}>{expanded ? 'Collapse' : 'Expand'} {sourceLabel ?? 'code'}</button>}
+        {copy && <CopyButton text={copyText} label={sourceLabel ? `Copy ${sourceLabel}` : `Copy code from ${label}`} />}
+      </div>}
+    </div>}
     <pre ref={pre} id={id} tabIndex={0} aria-label={sourceLabel} className={expanded || !bounded ? 'code-expanded' : 'code-preview'} onFocus={() => { if (overflowing) setExpanded(true) }}>{children}</pre>
   </div>
 }
@@ -120,7 +134,7 @@ function rehypeMessageOutline(footnoteLabelId: string) {
 }
 
 /** Collapse the reading viewport, never the retained source or Markdown input. */
-export function MessageContent({ text, copyText = text, label, format = 'plain', language, streaming = false, copy = true, bounded = format === 'plain', memoryKey = label }: MessageContentProps) {
+export function MessageContent({ text, copyText = text, label, format = 'plain', language, showLanguage = true, streaming = false, copy = true, bounded = format === 'plain', memoryKey = label }: MessageContentProps) {
   const preview = useStreamingText(text, streaming)
   const contentBounded = bounded && !language
   const [expanded, setExpanded] = usePresentationChoice(`content:${memoryKey}`)
@@ -151,25 +165,29 @@ export function MessageContent({ text, copyText = text, label, format = 'plain',
       return <input type="checkbox" checked={checked} disabled aria-label="Task status" />
     },
     code({ children, className }) {
-      return typeof children === 'string' && /(?:^|\s)language-(?:haskell|hs)(?:\s|$)/.test(className ?? '')
+      return typeof children === 'string' && /(?:^|\s)language-(?:haskell|hs)(?:\s|$)/i.test(className ?? '')
         ? <Code text={children} language="haskell" /> : <code className={className}>{children}</code>
     },
     pre({ children, node }) {
       // Markdown's code text is the rendered block, including its final newline.
       const code = node?.children.find(child => child.type === 'element' && child.tagName === 'code')
       const codeText = code?.type === 'element' ? code.children.map(child => child.type === 'text' ? child.value : '').join('') : ''
-      return <CodeBlock text={codeText} label={label} memoryKey={`code:${node?.position?.start.offset ?? 0}`}>{children}</CodeBlock>
+      const classes = code?.type === 'element' ? code.properties.className : undefined
+      const languageClass = Array.isArray(classes) && classes.find(value => typeof value === 'string' && /^language-[a-z0-9_+-]{1,28}$/i.test(value))
+      const name = typeof languageClass === 'string' ? languageClass.slice('language-'.length) : undefined
+      const caption = /^(hs|haskell)$/i.test(name ?? '') ? 'Haskell' : name
+      return <CodeBlock text={codeText} label={label} caption={showLanguage ? caption : undefined} memoryKey={`code:${node?.position?.start.offset ?? 0}`}>{children}</CodeBlock>
     },
-  }), [label])
+  }), [label, showLanguage])
   const markdown = useMemo(() => format === 'markdown' ? <Markdown skipHtml components={components}
     remarkPlugins={[remarkGfm]} remarkRehypeOptions={{ clobberPrefix: `user-content-${id}-` }}
     rehypePlugins={[[rehypeMessageOutline, `${id}-footnote-label`]]}>{preview}</Markdown>
     : null, [format, preview, components, id])
   const content = useMemo(() => format === 'markdown'
     ? markdown
-    : language ? <CodeBlock text={preview} copyText={copyText} label={label} sourceLabel={label} memoryKey={`content:${memoryKey}`} bounded={bounded} copy={copy}>
+    : language ? <CodeBlock text={preview} copyText={copyText} label={label} sourceLabel={label} caption={showLanguage ? 'Haskell' : undefined} memoryKey={`content:${memoryKey}`} bounded={bounded} copy={copy}>
       <Code text={preview} language={language} />
-    </CodeBlock> : <pre className="history-content" tabIndex={bounded ? 0 : undefined}>{preview}</pre>, [preview, copyText, label, memoryKey, copy, format, markdown, bounded, language])
+    </CodeBlock> : <pre className="history-content" tabIndex={bounded ? 0 : undefined}>{preview}</pre>, [preview, copyText, label, memoryKey, copy, format, markdown, bounded, language, showLanguage])
   return <div className={`message-content message-content-${format}`}>
     <div className={`message-content-viewport${expanded || !contentBounded ? ' message-content-expanded' : ''}`} ref={viewport}
       onFocusCapture={() => { if (contentBounded && overflowing) setExpanded(true) }}>
@@ -177,13 +195,12 @@ export function MessageContent({ text, copyText = text, label, format = 'plain',
         {content}
       </div>
     </div>
-    {!language && <div className="message-content-actions">
+    {!language && (copy || contentBounded && overflowing) && <div className="message-content-actions">
       {contentBounded && overflowing && <button type="button" aria-expanded={expanded} aria-controls={id} onClick={() => setExpanded(!expanded)}>
         {expanded ? 'Collapse' : 'Expand'} {label}
       </button>}
-      {copy && <CopyButton text={copyText} label={`Copy ${label}`}>Copy text</CopyButton>}
+      {copy && <CopyButton text={copyText} label={`Copy ${label}`} />}
     </div>}
-    {contentBounded && overflowing && <p className="message-content-note">{expanded ? 'Full content shown.' : 'Preview shown.'} Copy includes the full text.</p>}
   </div>
 }
 

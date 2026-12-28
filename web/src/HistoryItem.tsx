@@ -42,16 +42,22 @@ function presentJson(text: string): string {
   return structuredJson(text)?.text ?? text
 }
 
+export function isHaskellToolName(value: unknown): value is 'haskell' | 'haskell_sync' {
+  return value === 'haskell' || value === 'haskell_sync'
+}
+
 export function haskellSource(name: string | null | undefined, type: string, input: unknown): string | undefined {
-  if (name !== 'haskell' && name !== 'haskell_sync') return undefined
+  if (!isHaskellToolName(name)) return undefined
   // Custom input already is source. Parsing it would alter valid Haskell such as ["x"].
   if (type === 'custom_tool_call') return typeof input === 'string' ? input : undefined
+  if (type !== 'function_call') return undefined
   let argumentsValue = input
   if (typeof input === 'string') {
     try { argumentsValue = JSON.parse(input) } catch { return undefined }
   }
   if (typeof argumentsValue === 'string') return argumentsValue
   if (!object(argumentsValue)) return undefined
+  if (Object.hasOwn(argumentsValue, 'source') && Object.hasOwn(argumentsValue, 'code')) return undefined
   if (typeof argumentsValue.source === 'string') return argumentsValue.source
   return typeof argumentsValue.code === 'string' ? argumentsValue.code : undefined
 }
@@ -142,9 +148,9 @@ export default function HistoryItem({ entry, listItem = true, diagnostics = true
     <MessageContent text={part.text} copyText={part.copyText} format={part.format} language={part.language} bounded={part.kind === 'code'} memoryKey={`part:${index}`} label={`${part.label} item ${entry.position}${parts.length > 1 ? ` block ${index + 1}` : ''}`} />
   </div>)
   // Routine messages stay compact in Chat. History retains their full inspection surface.
-  const ordinaryMessage = publication && (view?.kind === 'human' || view?.kind === 'assistant') && !view.unknownBlocks
+  const ordinaryMessage = Boolean(publication && (view?.kind === 'human' || view?.kind === 'assistant') && !view.unknownBlocks)
   const rawContent = showRaw && <MessageContent key="raw" text={raw ?? 'Raw data could not be represented as JSON.'} label={`Raw item ${entry.position}`} />
-  return <MessagePresentation listItem={listItem} kind={view?.kind ?? 'activity'} title={view?.label ?? 'Unrecognized item · Raw data'} collapsed={view?.kind === 'reasoning' && view.texts.length > 0}
+  return <MessagePresentation listItem={listItem} kind={view?.kind ?? 'activity'} title={view?.label ?? 'Unrecognized item · Raw data'} quietTitle={ordinaryMessage} collapsed={view?.kind === 'reasoning' && view.texts.length > 0}
     details={diagnostics && !ordinaryMessage ? <>
       {publication && <p className="meta">Sequence {publication.sequence} · exchange {publication.requestId}</p>}
       <p className="meta">Item {entry.position} · hash {entry.hash} {entry.byteLen !== undefined && <>· {entry.byteLen} bytes</>}</p>
