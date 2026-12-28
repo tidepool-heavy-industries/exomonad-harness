@@ -22,10 +22,44 @@ const actor = { id: JSON.stringify(['run', '/worker', 'old']), name: '/worker', 
 const data: HarnessViewModel = { hostRun: 'run', actors: [actor, { ...actor, id: JSON.stringify(['run', '/workflow', 'w']), name: '/workflow', incarnation: 'w', kind: 'workflow', modelConversation: undefined }], nodes: [{ id: 'conv', name: 'Conversation A', state: 'active' }, { id: 'other', name: 'Unattached conversation', state: 'idle' }], timeline: [{ id: 'req', key: 'request:req', nodeId: 'conv', label: 'Selected request', kind: 'request', state: 'completed', startedAtMs: 1000, endedAtMs: 2000, historyRefreshKey: 'stable' }, { id: 'req', key: 'job:req', nodeId: 'other', label: 'Unrelated job', kind: 'job', state: 'completed', delivered: false, output: ' retained output ' }], inbox: [{ id: 'one', sender: '/worker', recipient: '/operator', message: 'selected message', type: 'MESSAGE', state: 'MESSAGE' }, { id: 'two', sender: '/other', recipient: '/operator', message: 'other progress', type: 'PROGRESS', state: 'PROGRESS' }] };
 function route(query = '?view=tree') { window.history.replaceState(null, '', '/' + query); }
 function tab(name: string) { fireEvent.click(screen.getByRole('link', { name })); }
-function choose() { fireEvent.click(within(screen.getByRole('complementary', { name: 'Workers' })).getByRole('link', { name: '/worker' })); }
+function choose(name = '/worker') {
+  fireEvent.click(screen.getByRole('button', { name: /^Worker:/ }));
+  fireEvent.click(within(screen.getByRole('complementary', { name: 'Workers' })).getByRole('link', { name }));
+}
 beforeEach(() => { route(); sessionStorage.clear(); clearDrafts(); });
 afterEach(() => { vi.restoreAllMocks(); vi.useRealTimers(); clearDrafts(); });
 describe('linked operator views', () => {
+  it('opens an unambiguous embedded root on a bare landing and pins its issued identity', () => {
+    const root = { ...actor, id: JSON.stringify(['run', '/root', 'first']), name: '/root', incarnation: 'first',
+      parentIdentity: null, modelConversation: undefined };
+    const current = { ...data, actors: [actor, root] };
+    window.history.replaceState(null, '', '/?theme=keep');
+    const mounted = render(<App data={current} />);
+    expect(window.location.pathname).toBe('/chat/root');
+    expect(new URL(window.location.href).searchParams.get('theme')).toBe('keep');
+    expect(new URL(window.location.href).searchParams.get('incarnation')).toBe('first');
+    expect(screen.getByRole('button', { name: 'Worker: Main chat · /root' })).toHaveAttribute('aria-expanded', 'false');
+    expect(screen.queryByRole('complementary', { name: 'Workers' })).toBeNull();
+
+    const replacement = { ...root, id: JSON.stringify(['run', '/root', 'second']), incarnation: 'second' };
+    mounted.rerender(<App data={{ ...current, actors: [actor, replacement] }} />);
+    expect(new URL(window.location.href).searchParams.get('incarnation')).toBe('first');
+    expect(screen.getByText(/This exact actor is unavailable/)).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Send input' })).toBeDisabled();
+  });
+  it('leaves ambiguous roots and explicit unselected Chat routes alone', () => {
+    const first = { ...actor, parentIdentity: null };
+    const second = { ...first, id: 'other-root', name: '/root' };
+    window.history.replaceState(null, '', '/');
+    const mounted = render(<App data={{ ...data, actors: [first, second] }} />);
+    expect(screen.getByRole('heading', { name: 'Tree', level: 1 })).toBeVisible();
+    expect(window.location.pathname).toBe('/');
+    mounted.unmount();
+    window.history.replaceState(null, '', '/chat');
+    render(<App data={{ ...data, actors: [first] }} />);
+    expect(screen.getByRole('button', { name: 'Worker: Choose a worker' })).toBeVisible();
+    expect(window.location.pathname).toBe('/chat');
+  });
   it('links exact actors to supplied model conversation, keeps selection across screens and uses global toggle', () => {
     render(<App data={data} />);
     fireEvent.click(screen.getByRole('link', { name: 'Open chat with /worker, running' }));
@@ -54,6 +88,20 @@ describe('linked operator views', () => {
     expect(screen.getByRole('heading', { name: 'Chat', level: 1 })).toBeVisible();
     expect(screen.queryByRole('region', { name: 'Request history' })).toBeNull();
     expect(new URL(window.location.href).searchParams.has('request')).toBe(false);
+    expect(new URL(window.location.href).searchParams.get('incarnation')).toBe('old');
+  });
+  it.each(['link', 'shortcut'])('returns to the selected chat from an inspector using the %s', method => {
+    route('?view=timeline&run=run&actor=%2Fworker&incarnation=old&request=req');
+    render(<App data={data} />);
+    expect(screen.getByRole('region', { name: 'Request history' })).toBeVisible();
+    if (method === 'link') tab('Chat');
+    else {
+      fireEvent.keyDown(window, { key: 'g' });
+      fireEvent.keyDown(window, { key: 'h' });
+    }
+    expect(screen.getByRole('heading', { name: 'Chat', level: 1 })).toBeVisible();
+    expect(screen.queryByRole('region', { name: 'Request history' })).toBeNull();
+    expect(window.location.pathname).toBe('/chat/worker');
     expect(new URL(window.location.href).searchParams.get('incarnation')).toBe('old');
   });
   it('conjoins endpoint/type filters and restores route on reload/popstate without losing unknown query', () => {
@@ -143,7 +191,7 @@ describe('linked operator views', () => {
     expect(operations).toHaveTextContent('Other refused');
     fireEvent.click(within(operations).getAllByText('Original command JSON')[1]!);
     expect(operations).toHaveTextContent('Other payload');
-    fireEvent.click(within(screen.getByRole('complementary', { name: 'Workers' })).getByRole('link', { name: '/workflow' }));
+    choose('/workflow');
     expect(screen.getByRole('checkbox', { name: 'All host operations' })).not.toBeChecked();
     expect(operations).not.toHaveTextContent('Other payload');
     expect(operations).toHaveTextContent('Other refused');
@@ -203,7 +251,7 @@ describe('linked operator views', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Send input' }));
     expect(input).toHaveValue('');
     expect(callback).toHaveBeenLastCalledWith({ action: 'input', target, text: ' exact\n text ' });
-    expect(screen.getByText(/Initial delivery to the host was uncertain/)).toBeVisible();
+    expect(screen.getByText(/Delivery unknown/)).toBeVisible();
   });
   it('keeps actor drafts separate across views and clears mounted drafts only on explicit logout', () => {
     route('?view=host');
@@ -213,7 +261,7 @@ describe('linked operator views', () => {
     tab('Timeline');
     tab('Chat');
     expect(screen.getByRole('textbox', { name: /^Message / })).toHaveValue('actor draft');
-    fireEvent.click(within(screen.getByRole('complementary', { name: 'Workers' })).getByRole('link', { name: '/workflow' }));
+    choose('/workflow');
     expect(screen.getByRole('textbox', { name: /^Message / })).toHaveValue('');
     choose();
     expect(screen.getByRole('textbox', { name: /^Message / })).toHaveValue('actor draft');

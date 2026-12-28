@@ -4,6 +4,8 @@ description: High Current petrol and verdigris for a working agent conversation
 colors:
   paper: "#03262a"
   panel: "#094044"
+  surface: "#0a3236"
+  soft-line: "#284c4d"
   ink: "#f4ebd6"
   muted: "#b0c8bb"
   line: "#456e6b"
@@ -22,13 +24,13 @@ colors:
 typography:
   body:
     fontFamily: "Inter, ui-sans-serif, system-ui, sans-serif"
-    fontSize: "13px"
+    fontSize: "14px"
     fontWeight: 400
-    lineHeight: 1.45
+    lineHeight: 1.5
   prose:
     fontFamily: "Inter, ui-sans-serif, system-ui, sans-serif"
     fontSize: "16px"
-    lineHeight: 1.7
+    lineHeight: 1.67
   code:
     fontFamily: '"IBM Plex Mono", ui-monospace, SFMono-Regular, Consolas, monospace'
     fontSize: "14px"
@@ -82,7 +84,7 @@ components:
 
 Cool petrol depth, warm human presence, and precise electrical energy frame a daily agent workspace. The conversation is the working surface; technical content remains readable and controls remain clearly actionable. Material character comes from color relationships and stable planes rather than texture behind text.
 
-This document captures the current CSS implementation based on integration revision `9f64c05`, including the Live Patina edits. The [style bible](docs/gui-style-bible.md) holds the approved broader direction; its proposed syntax palette and other unimplemented details are not current tokens. CSS in `web/src/tokens.css`, `WorkerChat.css`, `MountedForm.css`, and message presentation is the implementation source. The 2026-10-12 confirmation passed 59 browser tests, 363 unit tests, and 7 tooling tests; see [validation](docs/live-patina-validation.md) for evidence and limits.
+The conversation is a centered reading column with a compact header and a composer at its foot. Notebook cells appear beside the prose that prompted them. The [style bible](docs/gui-style-bible.md) holds the approved palette direction. CSS in `web/src/tokens.css`, `WorkerChat.css`, `ActorControls.css`, `MountedForm.css`, and message presentation defines the implemented roles. The original palette confirmation is recorded in [Live Patina validation](docs/live-patina-validation.md).
 
 **Key Characteristics:**
 
@@ -105,29 +107,29 @@ Brass (`pending`, `pending-text`, `waiting`) marks required responses and waitin
 
 ### Neutral
 
-Deep petrol (`paper`) is the canvas and composer textarea; petrol enamel (`panel`) supports controls, tool containers, and forms. Ivory (`ink`) carries primary text; pale sage (`muted`) carries supporting text. Quiet seams (`line`) divide surfaces, while lighter enamel edges (`control-border`) identify interactive boundaries.
+Deep petrol (`paper`) is the canvas. Petrol enamel (`panel`) supports controls and forms. A muted petrol plane (`surface`) lifts human messages, the composer, and subpanels. Ivory (`ink`) carries primary text and pale sage (`muted`) carries supporting text. Quiet seams (`soft-line` and `line`) divide surfaces, and lighter enamel edges (`control-border`) identify interactive boundaries.
 
 **The Current Rule.** Reserve filled verdigris for primary actions; keep evidence disclosures and navigation quiet.
 
 ## Typography
 
-The existing Inter/system sans stack serves controls and prose; IBM Plex Mono with system monospace fallbacks serves code. IBM Plex Mono regular (400) and semibold (600) are now self-hosted as WOFF2 through `@font-face` with `font-display: swap`, preserving the existing typeface choice without relying on installed fonts or a third-party service. The Inter name remains a system-fallback stack rather than a bundled sans font. Font provenance and the upstream SIL Open Font License are retained in [web/src/fonts](web/src/fonts/README.md). Browser font-loading and equal-glyph-width checks passed for desktop and narrow chat. The compact root UI remains 13px, chat prose is 16px, and rendered plain source uses 14px code with a 1.65 line height. Diagnostic content uses 12px. Legacy history prose remains 14px and some message headers retain smaller sizes; this pass does not normalize all typography.
+The Inter/system sans stack serves controls and prose. IBM Plex Mono regular (400) and semibold (600) are self-hosted as WOFF2 with `font-display: swap`, and use system monospace fallbacks. The root UI is 14px. Live and retained chat prose use 16px with a 1.67 line height, source uses 14px with a 1.65 line height, and diagnostic content uses 12px. Font provenance and the upstream SIL Open Font License are retained in [web/src/fonts](web/src/fonts/README.md).
 
-Prose measure is capped through the existing `--prose-measure` (72ch). Fenced code and identified tool source share the 14px code token and a 1.65 line height; inline code retains `.9em`. Identified Haskell tool source and explicitly tagged Haskell Markdown fences share one code frame with wrapping, copy and expansion controls, and Refractor core with only its Haskell grammar. Tool source enters the frame directly, so Markdown fence markers inside source remain literal. Keywords and operators use the link tone, strings use pending text, comments use muted text, and numbers and types use the accent. Source whitespace remains exact and long strings soft-wrap. Live tool previews use the same renderer when provider-issued metadata names `haskell` or `haskell_sync`; unfinished function arguments remain literal JSON until ordinary parsing identifies the source. Open Haskell Markdown fences highlight while streaming. Live parsing and highlighting coalesce at an 80 ms cadence within the output owner’s bounded preview, while completion renders immediately and copying retains the latest exact input. Unnamed tool previews and other languages remain plain. No additional font assets are loaded.
+Prose measure is capped at 68ch. Fenced code and identified Haskell source share the 14px code token and a 1.65 line height. Inline code uses `.9em`. The Haskell renderer preserves literal source, soft-wraps long lines, and uses wrapping, copy, and expansion controls. Keywords and operators use the link tone, strings use pending text, comments use muted text, and numbers and types use the accent. Completed Haskell tool calls can show retained output in the same cell. Live parsing and highlighting coalesce at an 80 ms cadence within the bounded preview. Completion renders immediately, and copying retains the exact input.
 
 ## Layout
 
-The general application uses a centered container capped at 1200px; chat expands to 1440px. Desktop worker navigation occupies a collapsible 15–19rem column beside the conversation. The gap scales with window width. At 700px and below, chat becomes one column with a worker switcher and optional compact composer. General rows adapt at 600px. At viewport heights of 600px or less, chat permits page scrolling rather than squeezing the transcript behind its composer. Coarse-pointer chat controls have a 44px minimum height.
+The workspace views use a centered container capped at 1200px. Chat uses one 48rem column at every width, with responsive transcript and composer gutters. At viewport heights of 650px or less, the full page scrolls so the transcript and composer have room. General rows adapt at 600px. Coarse-pointer header controls have a 44px minimum height.
 
 Spacing is primarily 4, 8, 12, 16, and 24px. Mounted forms reduce their padding to 12px on narrow screens. Reading, selection, drafts, disclosures, and intentional focus remain product requirements.
 
 ## Elevation & Depth
 
-Transcript depth is mostly tonal: canvas, panel, and quiet borders. Do not introduce transparency or blur behind reading text. The worker tree retains a small existing shadow (`0 2px 5px rgb(0 0 0 / 10%)`); this is not a general card elevation rule. No new animation system is part of Live Patina. Reduced-motion CSS suppresses animation and transition duration and disables smooth scrolling.
+The canvas, panel, and quiet borders establish depth while reading. Native popovers keep navigation and recovery above the transcript. Reduced-motion CSS suppresses animation and transition duration and disables smooth scrolling.
 
 ## Shapes
 
-Controls and mounted forms have gently curved corners (6px). Form options and human-message surfaces use tighter corners (4px); source blocks use 8px. Other established component-specific radii remain in place. Preserve thin boundaries and do not replace the working interface with decorative material textures.
+Controls and mounted forms have gently curved corners (6px). Form options use 4px. Conversation panels and code frames use 10–14px. Human messages use one tighter corner at the lower end of the bubble.
 
 ## Components
 
@@ -137,15 +139,15 @@ Primary Send and form-submit controls use verdigris fills, deep ink labels, and 
 
 ### Inputs / Fields
 
-Fields use panel fill, ivory text, enamel borders, 8px padding, and 6px corners. The composer textarea uses the darker canvas fill. Invalid form inputs use the error border. Radio and checkbox controls inherit the accent color; checked form options use canvas fill and an accent edge. Focus within a form option retains the accent outline.
+Fields use panel fill, ivory text, enamel borders, 8px padding, and 6px corners. The composer keeps writing and sending on a single surface, and offers a reading mode that preserves the draft. Invalid form inputs use the error border. Radio and checkbox controls inherit the accent color. Checked form options use canvas fill and an accent edge, and focus within a form option retains the accent outline.
 
 ### Cards / Containers
 
-Tool containers retain panel fill and 6px corners; source blocks use canvas fill and 8px corners. Open mounted forms use a brass border, while their heading remains ivory. Submitted answers retain their readable content and details disclosure. Human message containers retain panel fill and 4px corners.
+Notebook cells use a quiet frame with source and output in reading order. Generic tool activity and cell diagnostics use disclosures. Open mounted forms use a brass border with an ivory heading. Submitted answers retain their readable content and details disclosure.
 
 ### Navigation
 
-Current tabs use an accent underline and semibold weight. Selected worker rows use panel fill and a semibold accent link. The worker switcher opens the list over narrow conversations. Session settings and actor controls live in separate popovers. Keep both outside the transcript so reading position and composer placement stay steady.
+The embedded header shows the selected conversation, a switcher, and conversation options alongside Workspace and Session. Worker search and exact links are available in the switcher. Workspace opens Tree, Timeline, and Inbox. Session handles connection and recovery. Only one popover opens at a time. Standalone views retain tabs with an accent underline on the current view.
 
 ## Do's and Don'ts
 

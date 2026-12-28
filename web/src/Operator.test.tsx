@@ -29,6 +29,7 @@ function response(status: number, body?: unknown): Response {
 const fetchMock = vi.fn<typeof fetch>()
 beforeEach(() => {
   sockets.length = 0
+  window.history.replaceState(null, '', '/')
   sessionStorage.clear()
   fetchMock.mockReset()
   vi.restoreAllMocks()
@@ -94,6 +95,7 @@ describe('optional browser session', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Sign out' }))
 
     expect(await screen.findByRole('alert')).toHaveTextContent('Browser login is not enabled')
+    expect(screen.getByRole('button', { name: /Session issue/ })).toBeVisible()
     expect(screen.getByRole('button', { name: 'Sign out' })).toBeInTheDocument()
     expect(screen.queryByLabelText('Session secret')).not.toBeInTheDocument()
   })
@@ -102,7 +104,7 @@ describe('optional browser session', () => {
     fetchMock.mockResolvedValueOnce(response(200, { authenticated: true, authentication: 'tailscale', available: true }))
     render(<Operator />)
 
-    expect(await screen.findByText(/Session authenticated · Tailscale/)).toBeInTheDocument()
+    expect(await screen.findByText(/ · Tailscale/)).toBeInTheDocument()
     expect(screen.queryByLabelText('Session secret')).not.toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Sign out' })).not.toBeInTheDocument()
     expect(sockets).toHaveLength(1)
@@ -266,8 +268,7 @@ it('retains before sending and leaves host effects untouched when tab storage fa
   const socket = sockets[0]!
   socket.readyState = FakeSocket.OPEN
   socket.listeners.get('message')?.forEach((listener) => listener(new MessageEvent('message', { data: JSON.stringify({ type: 'snapshot', snapshot: { seq: '1', hostRun: 'run-1', actors: [{ identity: { run: 'run-1', actor: '/root', incarnation: 'one' }, parent: null, kind: 'model', lifecycle: 'waiting', modelConversation: '/root' }], conversations: [], requests: [], jobs: [], envelopes: [] } }) })))
-  fireEvent.click(await screen.findByRole('link', { name: 'Chat' }))
-  fireEvent.click(within(screen.getByRole('complementary', { name: 'Workers' })).getByRole('link', { name: '/root' }))
+  expect(await screen.findByRole('button', { name: 'Worker: Main chat · /root' })).toHaveAttribute('aria-expanded', 'false')
   fireEvent.change(screen.getByRole('textbox', { name: /^Message / }), { target: { value: '  λ preserved  ' } })
   vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new Error('storage unavailable') })
   fireEvent.click(screen.getByRole('button', { name: 'Send input' }))
@@ -290,8 +291,7 @@ it('sends recovery only explicitly, retains its exact ID on retry, and invalidat
     data: JSON.stringify({ type: 'snapshot', snapshot: { seq, hostRun: 'run-1', actors: [projected], conversations: [], requests: [], jobs: [], envelopes: [] } }),
   })))
   snapshot('1')
-  fireEvent.click(await screen.findByRole('link', { name: 'Chat' }))
-  fireEvent.click(within(screen.getByRole('complementary', { name: 'Workers' })).getByRole('link', { name: '/root' }))
+  expect(await screen.findByRole('button', { name: 'Worker: Main chat · /root' })).toHaveAttribute('aria-expanded', 'false')
   expect(socket.send).not.toHaveBeenCalled()
   fireEvent.click(screen.getByText('Actor controls', { selector: 'summary' }))
   expect(screen.getByRole('button', { name: 'Retire' })).toBeEnabled()

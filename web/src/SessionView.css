@@ -1,23 +1,25 @@
-.session-screen { width: min(100%, 560px); margin: 10vh auto; padding: 16px; }
-.session-screen h1 { font-size: 20px; }
-.session-screen p { margin-block: 12px; }
-.session-form { display: grid; gap: 8px; margin-block: 20px; }
-.session-form input { min-height: 40px; padding: 8px; border: 1px solid var(--control-border); background: var(--panel); }
-.session-screen button { min-height: 36px; padding: 6px 12px; border: 1px solid var(--line); background: var(--panel); cursor: pointer; }
-.session-form button[type="submit"] { justify-self: start; }
-.session-error { width: 100%; margin: 0; padding: 8px 0; color: var(--failed); overflow-wrap: anywhere; }
-.session-bar, .session-connection, .session-buttons, .account-selector-controls { display: flex; align-items: center; gap: 8px; }
-.session-bar { margin-inline-start: auto; }
-.session-connection { color: var(--muted); font-size: var(--diagnostic-size); }
-.session-connection::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--pending); }
-.session-connection[data-online="true"]::before { background: var(--accent); }
-.session-buttons, .account-selector-controls { flex-wrap: wrap; }
-.account-selector { margin-block: 16px; padding-block: 16px; border-block: 1px solid var(--line); }
+.session-screen { width: min(100%, 29rem); margin: 12dvh auto; padding: var(--chat-gutter); }
+.session-screen h1 { font-size: 1.6rem; letter-spacing: -.025em; line-height: 1.25; }
+.session-screen p { margin-block: .65rem; }
+.session-form { display: grid; gap: .55rem; margin-block: 1.25rem .65rem; }
+.session-form input { min-height: 44px; background: var(--surface); }
+.session-screen button { min-height: 42px; }
+.session-form button[type="submit"]:not(:disabled) {
+  justify-self: stretch; background: var(--accent); border-color: transparent; color: var(--action-ink); font-weight: 650;
+}
+.session-form button[type="submit"]:not(:disabled):hover { background: var(--action-hover, var(--accent)); }
+.session-screen .session-recheck { padding-inline: 0; background: transparent; color: var(--link); border-color: transparent; }
+.session-error { margin: 0; padding-block: 8px; color: var(--failed); overflow-wrap: anywhere; }
+.session-bar { flex: none; }
+.session-trigger { display: inline-flex; align-items: center; gap: .45rem; }
+.session-trigger::before { content: ""; width: .42rem; height: .42rem; flex: none; border-radius: 50%; background: var(--pending); }
+.session-trigger[data-online="true"]::before { background: var(--accent); }
+.session-trigger[data-alert="true"] { color: var(--failed); }
+.session-trigger[data-alert="true"]::before { background: var(--failed); }
+.session-buttons, .account-selector-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.account-selector { margin-block: 14px; padding-block: 14px; border-block: 1px solid var(--soft-line); }
 .account-selector label { display: block; font-weight: 600; margin-block-end: 8px; }
 .account-selector select { min-width: 0; flex-grow: 1; }
 .account-selector p { margin: 8px 0 0; }
-.session-actions > p:last-child { margin-bottom: 0; }
-@media (max-width: 560px) {
-  .session-connection span { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden; }
-  .session-bar > button { padding-inline: 6px; }
-}
+.session-actions > details { margin-block-start: .75rem; }
+@media (max-width: 420px) { .session-trigger { gap: .3rem; } }

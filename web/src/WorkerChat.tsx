@@ -1,4 +1,4 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { useWorkerReads } from './useWorkerReads'
 import { clearConversationViewportRetention } from './useConversationViewport'
 import ChatHistory, { clearChatHistoryRetention } from './ChatHistory'
@@ -51,31 +51,189 @@ function WorkflowMessages({ data, identity }: { data: HarnessViewModel; identity
   </section>
 }
 
-export default function WorkerChat({ data, route, navigate, transportPhase, issue, onAuthExpired, children, composer, outgoing }: {
-  data: HarnessViewModel; route: RouteState; navigate: (route: RouteState) => void
-  transportPhase: TransportPhase; issue?: string; onAuthExpired?: () => void; children?: ReactNode; composer?: ReactNode; outgoing?: ReactNode
+function workerTitle(actor: Actor, rootKey?: string) {
+  return actor.displayLabel || (actor.id === rootKey ? 'Main chat' : actor.name)
+}
+
+export function WorkerNavigation({ data, route, navigate, root, children }: {
+  data: HarnessViewModel; route: RouteState; navigate: (route: RouteState) => void; root?: HostActorIdentity; children?: ReactNode
+}) {
+  const [workersOpen, setWorkersOpen] = useState(false)
+  const [search, setSearch] = useState('')
+  const [page, setPage] = useState(0)
+  const optionsId = useId()
+  const pickerId = useId()
+  const options = useRef<HTMLDivElement>(null)
+  const picker = useRef<HTMLElement>(null)
+  const workerSwitcher = useRef<HTMLButtonElement>(null)
+  const searchField = useRef<HTMLInputElement>(null)
+  const selectedLink = useRef<HTMLAnchorElement>(null)
+  const jumpPending = useRef(false)
+  const focusSearch = useRef(false)
+  const identity = route.selection.kind === 'actor' ? route.selection.identity : undefined
+  const context = identity && actorIdentityKey(identity)
+  const rootKey = root && actorIdentityKey(root)
+  const resolved = resolveSelection(data, route.selection)
+  const title = resolved.actor ? workerTitle(resolved.actor, rootKey) : identity?.actor ?? 'Choose a worker'
+  const titlePath = identity && title !== identity.actor ? ` · ${identity.actor}` : ''
+
+  const { workers, names } = useMemo(() => {
+    const workers = [...(data.actors ?? [])].sort((a, b) =>
+      Number(!['running', 'waiting'].includes(a.lifecycle)) - Number(!['running', 'waiting'].includes(b.lifecycle))
+      || a.name.localeCompare(b.name) || a.incarnation.localeCompare(b.incarnation))
+    const names = new Map<string, number>()
+    for (const actor of workers) names.set(actor.name, (names.get(actor.name) ?? 0) + 1)
+    return { workers, names }
+  }, [data.actors])
+  const shown = useMemo(() => {
+    if (!workersOpen) return
+    const term = search.trim().toLowerCase()
+    return pageRows(term ? workers.filter(actor =>
+      `${workerTitle(actor, rootKey)} ${actor.name} ${actor.kind} ${actor.incarnation} ${actor.lifecycle} ${actor.run}`.toLowerCase().includes(term)) : workers, page, 100)
+  }, [workersOpen, workers, search, page, rootKey])
+
+  useLayoutEffect(() => {
+    options.current?.hidePopover?.()
+    setWorkersOpen(false)
+  }, [context, route.screen])
+  useLayoutEffect(() => {
+    const panel = picker.current
+    const onToggle = (event: Event) => {
+      if ((event as ToggleEvent).newState === 'closed') setWorkersOpen(false)
+    }
+    panel?.addEventListener('toggle', onToggle)
+    return () => panel?.removeEventListener('toggle', onToggle)
+  }, [])
+  useLayoutEffect(() => {
+    if (workersOpen) {
+      picker.current?.showPopover?.()
+      if (focusSearch.current) searchField.current?.focus({ preventScroll: true })
+    } else picker.current?.hidePopover?.()
+  }, [workersOpen])
+
+  function focusSelectedWorker() {
+    selectedLink.current?.focus({ preventScroll: true })
+    selectedLink.current?.scrollIntoView?.({ block: 'nearest' })
+  }
+  useLayoutEffect(() => {
+    if (!jumpPending.current) return
+    jumpPending.current = false
+    focusSelectedWorker()
+  }, [search, page])
+
+  function jumpToSelectedWorker() {
+    if (!context || !resolved.actor) return
+    const selectedIndex = workers.findIndex(actor => actorIdentityKey(identityOf(actor)) === context)
+    if (selectedIndex < 0) return
+    const destination = Math.floor(selectedIndex / 100)
+    if (!search && shown?.page === destination) focusSelectedWorker()
+    else {
+      jumpPending.current = true
+      setSearch('')
+      setPage(destination)
+    }
+  }
+
+  function closePicker(restoreFocus: boolean) {
+    setWorkersOpen(false)
+    if (restoreFocus) workerSwitcher.current?.focus({ preventScroll: true })
+  }
+
+  function workerLink(target: HostActorIdentity, label: ReactNode, name = target.actor, inPicker = false) {
+    const next: RouteState = { ...route, screen: 'chat', selection: { kind: 'actor', identity: target }, requestId: undefined, global: false }
+    const current = context === actorIdentityKey(target)
+    return <a href={routeUrl(next, new URL(window.location.href)).href}
+      aria-label={name} ref={current && inPicker ? selectedLink : undefined} aria-current={current ? 'page' : undefined}
+      onClick={event => handleNavigationClick(event, () => {
+        closePicker(inPicker)
+        navigate(next)
+      })}>{label}</a>
+  }
+
+  return <div className="worker-navigation" onKeyDown={event => {
+    if (workersOpen && event.key === 'Escape') {
+      event.preventDefault()
+      closePicker(true)
+    }
+  }}>
+    <button ref={workerSwitcher} className="worker-switcher" type="button"
+      title={identity?.actor} aria-expanded={workersOpen} aria-controls={pickerId}
+      onClick={event => {
+        focusSearch.current = event.detail === 0 || !window.matchMedia?.('(pointer: coarse)').matches
+        setWorkersOpen(open => !open)
+      }}
+      aria-label={`Worker: ${title}${titlePath}`}>
+      <span>{title}</span>
+      <svg aria-hidden="true" width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5">
+        <path d="m4 6 4 4 4-4" />
+      </svg>
+    </button>
+    <aside ref={picker} id={pickerId} aria-label="Workers" hidden={!workersOpen} className="worker-picker"
+      {...{ popover: 'auto' }}>
+      {shown && <>
+        <div className="worker-picker-tools">
+          <label>Find worker<input ref={searchField} type="search" value={search}
+            onChange={event => { setSearch(event.currentTarget.value); setPage(0) }} /></label>
+          {identity && resolved.actor && <button type="button" onClick={jumpToSelectedWorker}>Jump to selected worker</button>}
+        </div>
+        {identity && !resolved.actor && <div className="hint">Selected worker unavailable {workerLink(identity, identity.actor)}</div>}
+        <ul role="list">{shown.rows.map(actor => {
+          const duplicate = (names.get(actor.name) ?? 0) > 1
+          const exact = `run ${actor.run} · incarnation ${actor.incarnation}`
+          const label = workerTitle(actor, rootKey)
+          const visiblePath = label !== actor.name
+          return <li key={actorIdentityKey(identityOf(actor))}>
+            {workerLink(identityOf(actor), <>
+              <span className="worker-picker-name">{label}</span>
+              <span className="meta">{visiblePath && `${actor.name} · `}{actor.kind === 'workflow' ? 'Workflow' : 'Model'} · {actor.lifecycle}{duplicate && ` · ${exact}`}</span>
+              {actor.lifecycle === 'lost' && actor.terminal && <span className="worker-terminal">{actor.terminal.summary}</span>}
+            </>, `${label}${visiblePath ? ` · ${actor.name}` : ''}${duplicate ? ` · ${exact}` : ''}`, true)}
+          </li>
+        })}</ul>
+        {!shown.total && <p className="hint">No workers match.</p>}
+        {shown.pageCount > 1 && <div className="history-controls">
+          <button disabled={shown.page === 0} onClick={() => setPage(shown.page - 1)}>Previous workers</button>
+          <span>Page {shown.page + 1} of {shown.pageCount}</span>
+          <button disabled={shown.page + 1 === shown.pageCount} onClick={() => setPage(shown.page + 1)}>Next workers</button>
+        </div>}
+      </>}
+    </aside>
+    {children && <>
+      <button type="button" className="conversation-options-trigger" aria-label="Conversation options"
+        title="Conversation options" {...{ popovertarget: optionsId }}>
+        <svg aria-hidden="true" width="20" height="20" viewBox="0 0 20 20" fill="currentColor">
+          <circle cx="4" cy="10" r="1.4" /><circle cx="10" cy="10" r="1.4" /><circle cx="16" cy="10" r="1.4" />
+        </svg>
+      </button>
+      <div ref={options} id={optionsId} {...{ popover: 'auto' }} className="options-panel conversation-options">
+        <div className="toolbar"><strong>Conversation options</strong>
+          <button type="button" {...{ popovertarget: optionsId, popovertargetaction: 'hide' }}>Close</button>
+        </div>
+        {identity && <details className="actor-technical-details"><summary>Actor details</summary>
+          <p className="meta">run {identity.run} · incarnation {identity.incarnation}</p>
+          {resolved.actor && <dl className="actor-details">
+            <dt>Actor</dt><dd>{resolved.actor.kind} · {resolved.actor.lifecycle}</dd>
+            {resolved.actor.parentIdentity && <><dt>Parent</dt><dd>{workerLink(resolved.actor.parentIdentity, resolved.actor.parentIdentity.actor)} · incarnation {resolved.actor.parentIdentity.incarnation}</dd></>}
+            {resolved.conversationId && <><dt>Conversation</dt><dd className="mono">{resolved.conversationId}</dd></>}
+            {resolved.actor.activeRound && <><dt>Active round</dt><dd className="mono">{resolved.actor.activeRound}</dd></>}
+            {resolved.actor.modelHeadRequest && <><dt>History head</dt><dd className="mono">{resolved.actor.modelHeadRequest}</dd></>}
+          </dl>}
+        </details>}
+        {children}
+      </div>
+    </>}
+  </div>
+}
+
+export default function WorkerChat({ data, route, transportPhase, issue, onAuthExpired, composer, outgoing }: {
+  data: HarnessViewModel; route: RouteState
+  transportPhase: TransportPhase; issue?: string; onAuthExpired?: () => void; composer?: ReactNode; outgoing?: ReactNode
 }) {
   const viewportRef = useRef<HTMLDivElement>(null)
   const contentRef = useRef<HTMLDivElement>(null)
-  const optionsId = useId()
-  const options = useRef<HTMLDivElement>(null)
-  const selectedLink = useRef<HTMLAnchorElement>(null)
-  const jumpPending = useRef(false)
-  const workerSwitcher = useRef<HTMLButtonElement>(null)
-  const workerPickerId = useId()
-  const [narrow] = useState(() => window.matchMedia?.('(max-width: 700px)'))
-  const [workersOpen, setWorkersOpen] = useState(() => !narrow?.matches)
-  useEffect(() => {
-    const resize = () => setWorkersOpen(!narrow.matches)
-    narrow?.addEventListener('change', resize)
-    return () => narrow?.removeEventListener('change', resize)
-  }, [narrow])
-  const [search, setSearch] = useState('')
-  const [page, setPage] = useState(0)
   const resolved = resolveSelection(data, route.selection)
   const identity = route.selection.kind === 'actor' ? route.selection.identity : undefined
   const context = identity ? actorIdentityKey(identity) : undefined
-  useLayoutEffect(() => { options.current?.hidePopover?.() }, [context])
   const retained = context ? retainedChats.get(context) : undefined
   const outputOrigin = resolved.actor?.outputOrigin ?? retained?.outputOrigin
   const conversationId = !issue && identity && (resolved.actor?.kind === 'model' || resolved.missing)
@@ -101,7 +259,7 @@ export default function WorkerChat({ data, route, navigate, transportPhase, issu
     ? <ChatHistory key={historyKey} cacheKey={historyKey} requestId={head.id}
         requests={requests} historyRevisions={historyRevisions} active={active} refreshKey={refreshKey}
         liveOutput={outputOrigin ? undefined : liveOutput} ready={ready} onAuthExpired={onAuthExpired} />
-    : <p>{ambiguousConversation ? 'No exact history head is available for this actor.'
+    : <p className="conversation-empty">{ambiguousConversation ? 'No exact history head is available for this actor.'
       : resolved.missing ? 'The host has no retained conversation association for this exact actor.'
       : 'No retained model exchange is available yet.'}</p>
   useEffect(() => {
@@ -110,94 +268,10 @@ export default function WorkerChat({ data, route, navigate, transportPhase, issu
     retainedChats.set(context, { conversationId: conversationId ?? retained?.conversationId, head: head ? { id: head.id } : retained?.head, outputOrigin })
     while (retainedChats.size > MAX_RETAINED_CHATS) retainedChats.delete(retainedChats.keys().next().value!)
   }, [context, identity, conversationId, head, outputOrigin])
-  const workers = [...(data.actors ?? [])].sort((a, b) =>
-    Number(!['running', 'waiting'].includes(a.lifecycle)) - Number(!['running', 'waiting'].includes(b.lifecycle))
-    || a.name.localeCompare(b.name) || a.incarnation.localeCompare(b.incarnation))
-  const shown = pageRows(workers.filter(actor => `${actor.name} ${actor.kind} ${actor.incarnation} ${actor.lifecycle} ${actor.run}`.toLowerCase().includes(search.toLowerCase())), page, 100)
-  useLayoutEffect(() => {
-    if (!jumpPending.current) return
-    jumpPending.current = false
-    selectedLink.current?.focus()
-  }, [search, page])
-  function jumpToSelectedWorker() {
-    if (!identity || !resolved.actor) return
-    const selectedIndex = workers.findIndex(actor => actorIdentityKey(identityOf(actor)) === actorIdentityKey(identity))
-    if (selectedIndex < 0) return
-    const destination = Math.floor(selectedIndex / 100)
-    if (!search && page === destination) selectedLink.current?.focus()
-    else {
-      jumpPending.current = true
-      setSearch('')
-      setPage(destination)
-    }
-  }
-  function workerLink(target: HostActorIdentity, label: ReactNode) {
-    const next: RouteState = { ...route, screen: 'chat', selection: { kind: 'actor', identity: target }, requestId: undefined, global: false }
-    const current = context === actorIdentityKey(target)
-    return <a href={routeUrl(next, new URL(window.location.href)).toString()}
-      ref={current ? selectedLink : undefined} aria-current={current ? 'page' : undefined}
-      onClick={event => handleNavigationClick(event, () => {
-        navigate(next)
-        if (narrow?.matches) {
-          setWorkersOpen(false)
-          workerSwitcher.current?.focus({ preventScroll: true })
-        }
-      })}>{label}</a>
-  }
-  return <div className={`worker-chat${workersOpen ? ' workers-open' : ' workers-closed'}`}>
-    <aside className="worker-chat-list" aria-label="Workers" onBlur={event => {
-      if (narrow?.matches && !event.currentTarget.contains(event.relatedTarget)) setWorkersOpen(false)
-    }}>
-      <button title={workersOpen ? 'Hide workers' : 'Show workers'} ref={workerSwitcher} className="worker-switcher" type="button" aria-expanded={workersOpen} aria-controls={workerPickerId}
-        onClick={() => setWorkersOpen(!workersOpen)}
-        aria-label={`Worker: ${identity?.actor ?? 'Choose worker'} · ${workersOpen ? 'Hide' : 'Show'} workers`}>
-        <svg aria-hidden="true" width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.5">
-          <rect x="2" y="3" width="16" height="14" rx="2" /><path d="M8 3v14" />
-        </svg>
-        <span>{workersOpen ? 'Hide workers' : 'Show workers'}</span>
-      </button>
-      <div id={workerPickerId} hidden={!workersOpen} className="worker-picker" onKeyDown={event => {
-        if (event.key === 'Escape') { setWorkersOpen(false); workerSwitcher.current?.focus() }
-      }}>
-        <label>Find worker<input type="search" value={search} onChange={event => { setSearch(event.target.value); setPage(0) }} /></label>
-        {identity && resolved.actor && <button type="button" onClick={jumpToSelectedWorker}>Jump to selected worker</button>}
-        {identity && !resolved.actor && <p>{workerLink(identity, identity.actor)} · selected exact actor unavailable</p>}
-        <ul>{shown.rows.map(actor => <li key={actorIdentityKey(identityOf(actor))}>
-          {workerLink(identityOf(actor), actor.name)}
-          <span className="meta">{actor.kind} · {actor.lifecycle}</span>
-          {actor.lifecycle === 'lost' && actor.terminal && <p>{actor.terminal.summary}</p>}
-        </li>)}</ul>
-        {!shown.total && <p>No workers match.</p>}
-        {shown.pageCount > 1 && <div className="history-controls">
-          <button disabled={shown.page === 0} onClick={() => setPage(shown.page - 1)}>Previous workers</button>
-          <span>Page {shown.page + 1} of {shown.pageCount}</span>
-          <button disabled={shown.page + 1 === shown.pageCount} onClick={() => setPage(shown.page + 1)}>Next workers</button>
-        </div>}
-      </div>
-    </aside>
-    <section className="worker-chat-conversation" aria-label="Selected worker Chat">
-      <div className="conversation-heading">
-        <h2 title={identity?.actor}>{identity?.actor ?? 'Choose a worker'}</h2>
-        <button type="button" aria-label="Conversation options" {...{ popovertarget: optionsId }}>Options</button>
-        <div ref={options} id={optionsId} {...{ popover: 'auto' }} className="options-panel conversation-options">
-          <div className="toolbar"><strong>{identity?.actor ?? 'Conversation'}</strong>
-            <button type="button" {...{ popovertarget: optionsId, popovertargetaction: 'hide' }}>Close</button>
-          </div>
-          {identity && <details className="actor-technical-details"><summary>Actor details</summary>
-            <p className="meta">run {identity.run} · incarnation {identity.incarnation}</p>
-            {resolved.actor && <dl className="actor-details">
-              <dt>Actor</dt><dd>{resolved.actor.kind} · {resolved.actor.lifecycle}</dd>
-              {resolved.actor.parentIdentity && <><dt>Parent</dt><dd>{workerLink(resolved.actor.parentIdentity, resolved.actor.parentIdentity.actor)} · incarnation {resolved.actor.parentIdentity.incarnation}</dd></>}
-              {resolved.conversationId && <><dt>Conversation</dt><dd className="mono">{resolved.conversationId}</dd></>}
-              {resolved.actor.activeRound && <><dt>Active round</dt><dd className="mono">{resolved.actor.activeRound}</dd></>}
-              {exactHead && <><dt>History head</dt><dd className="mono">{exactHead}</dd></>}
-            </dl>}</details>}
-          {children}
-        </div>
-      </div>
+  return <section className="worker-chat-conversation" aria-label="Selected worker Chat">
       <div ref={viewportRef} className="worker-chat-scroll" role="region" aria-label="Worker conversation" tabIndex={0}>
         <div ref={contentRef} className="worker-chat-content">
-          {issue ? <p role="alert">{issue}</p> : !identity ? <p>Select a worker to open its messages and controls.</p> :
+          {issue ? <p role="alert">{issue}</p> : !identity ? <p className="conversation-empty">Select a worker to open its messages and controls.</p> :
             <>
               {resolved.actor && !['running', 'waiting'].includes(resolved.actor.lifecycle) &&
                 <p role="status">This actor is {resolved.actor.lifecycle}. Its Chat is read-only; retained history remains available.</p>}
@@ -213,7 +287,6 @@ export default function WorkerChat({ data, route, navigate, transportPhase, issu
           {outgoing}
         </div>
       </div>
-      {composer}
-    </section>
-  </div>
+      {composer && <div className="chat-composer-frame">{composer}</div>}
+  </section>
 }

@@ -1,7 +1,7 @@
 # Operator web view
 
-Chat uses [Live Patina](../DESIGN.md) with full prose, expandable code/results, inline
-forms, and execution observations attached to tool calls. The
+Chat uses [Live Patina](../DESIGN.md) with full prose, inline notebook cells and
+forms, and expandable execution details. The
 [chat brief](../docs/gui-usability-brief.md) records the current design decisions;
 the [telemetry PRD](../docs/gui-execution-telemetry-prd.md) requests compiler/effect
 observations that are not yet available. Pending-form indicators cover loaded
@@ -22,18 +22,20 @@ launcher uses the prepared executable and `web/dist`; it does not build them.
 The embedded operator uses the host's existing actor capabilities, not the
 standalone demo command grammar.
 
-The embedded view starts at Tree. Each worker opens a linkable `/chat/…` page.
-The worker list includes model and workflow actors. Workflow pages show retained
-mailbox observations. Model pages show the exact associated exchange history.
-Retired or lost workers remain readable with commands disabled. Previous `/host`
-and `?view=host` links open this same actor page.
+An embedded session at `/` opens the main chat when the host reports one active
+model root for the current run. Each worker opens a linkable `/chat/…` page pinned
+to its run, path, and incarnation. This includes legacy `/host` and `?view=host`
+links. Model pages show the exact associated exchange history, and workflow pages
+show retained mailbox observations. Retired or lost workers remain readable with
+commands disabled.
 
-- Use **Show workers** to reopen the list. **Jump to selected worker** clears
-  the search, opens the matching page and focuses the exact worker.
-- **Options** holds actor details, retirement and host operations. Operations
+- Open the worker switcher from the conversation title. **Jump to selected worker**
+  clears search and focuses the exact worker on the matching result page.
+- **Workspace** opens Tree, Timeline, and Inbox.
+- **Conversation options** holds actor details, retirement and host operations. Operations
   default to this worker. Choose **All host operations** to review other workers.
 - **Session** holds connection checks, keyboard shortcuts, saved model accounts
-  when available, and sign-out when supported. Escape dismisses either panel.
+  when available, and sign-out when supported. Escape dismisses the open panel.
 - On small screens, **Read conversation** folds the composer and keeps the
   draft. A refused message can be edited in an empty composer. Editing sends
   nothing until you choose **Send** or press Ctrl/Cmd + Enter.

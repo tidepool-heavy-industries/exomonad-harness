@@ -8,28 +8,29 @@ web
 
 ## Users
 
-The daily technical operator is the primary user for this GUI evaluation. Desktop
-is the primary working environment; narrow layouts and browser zoom must remain
-usable. The broader product audience remains an open decision.
+The primary user works with an agent as a daily companion. The conversation must
+remain comfortable to read and write in on desktop, at narrow widths, and at
+browser zoom.
 
 ## Product Purpose
 
-The GUI must succeed as a daily agent workspace without limiting its broader
-purpose to that role. Users read streaming answers and Haskell, inspect tool
-execution, respond to inline forms, and steer agents while retaining context.
+The GUI supports sustained conversations with agents. Users read streaming
+answers and inline notebook cells, respond to forms in context, and steer agents
+without losing their place.
 
 ## Operating Context
 
-The conversation is the primary working surface, with worker navigation and
-supporting tree, timeline, inbox, and recovery views. Frontend iteration must be
-possible with synthetic browser fixtures while the full engine is unavailable.
-Fixture evidence does not establish live engine correctness.
+An embedded session opens the main conversation when the current root is
+unambiguous. Exact worker links keep their original target. The compact header
+holds worker switching, tree, timeline, inbox, and recovery. Synthetic browser
+fixtures support frontend iteration independently of live engine qualification.
 
 ## Capabilities and Constraints
 
-Code and tool results are first-class content. Diagnostic metadata remains
-accessible through disclosure. Preserve drafts, selection, reading position,
-keyboard access, deliberate focus, and readable submitted responses.
+Notebook source and retained results appear in the conversation. Diagnostic
+metadata remains accessible through disclosure. Preserve drafts, selection,
+reading position, keyboard access, deliberate focus, and readable submitted
+responses.
 
 Execution labels must reflect observed evidence: retained output does not by
 itself establish successful execution. Missing telemetry is a separate engine

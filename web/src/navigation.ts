@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useState, type MouseEvent } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useState, type MouseEvent } from 'react';
 import type { RouteState, Screen } from './client-contract';
+import type { HostActorIdentity } from './protocol';
 
 const keys = ['view', 'run', 'actor', 'incarnation', 'conversation', 'global', 'request', 'sender', 'recipient', 'type'] as const;
 const screens: readonly Screen[] = ['tree', 'timeline', 'inbox', 'command', 'chat'];
@@ -149,10 +150,25 @@ export function handleNavigationClick(event: MouseEvent<HTMLAnchorElement>, navi
   navigate();
 }
 
-export function useRoute() {
-  const [parsed, setParsed] = useState(() => parseRoute(new URL(window.location.href)));
+export function useRoute(embeddedRoot?: HostActorIdentity) {
+  const [location, setLocation] = useState(() => window.location.href);
+  const current = useMemo(() => new URL(location), [location]);
+  const parsed = useMemo(() => parseRoute(current), [current]);
+  const landing = useMemo<RouteState | undefined>(() => {
+    if (!embeddedRoot || current.pathname !== '/' || keys.some(key => current.searchParams.has(key))) return;
+    return { ...defaultRoute, screen: 'chat', selection: { kind: 'actor', identity: embeddedRoot } };
+  }, [current, embeddedRoot]);
+
+  useLayoutEffect(() => {
+    // Pin the issued incarnation once. Later snapshots can make it unavailable,
+    // but only an explicit navigation may select another incarnation.
+    if (!landing || window.location.href !== location) return;
+    const exact = routeUrl(landing, current);
+    window.history.replaceState(null, '', exact);
+    setLocation(exact.href);
+  }, [current, landing, location]);
   useEffect(() => {
-    const pop = () => setParsed(parseRoute(new URL(window.location.href)));
+    const pop = () => setLocation(window.location.href);
     window.addEventListener('popstate', pop);
     return () => window.removeEventListener('popstate', pop);
   }, []);
@@ -161,7 +177,7 @@ export function useRoute() {
     const next = routeUrl(route, current);
     if (next.href !== current.href)
       window.history[replace ? 'replaceState' : 'pushState'](null, '', next);
-    setParsed({ route });
+    setLocation(next.href);
   }, []);
-  return { ...parsed, navigate };
+  return { ...(landing ? { route: landing, issue: undefined } : parsed), navigate };
 }

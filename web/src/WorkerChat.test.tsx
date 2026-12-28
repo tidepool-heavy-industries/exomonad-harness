@@ -1,6 +1,6 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import WorkerChat, { clearWorkerChatRetention } from './WorkerChat'
+import WorkerChat, { clearWorkerChatRetention, WorkerNavigation } from './WorkerChat'
 import type { RouteState } from './client-contract'
 import { actorIdentityKey } from './protocol'
 import { HistoryReadError, readHistoryPage, type HistoryPage } from './history-client'
@@ -19,8 +19,16 @@ function history(id: string, text = `Messages for ${id}`): HistoryPage {
 }
 const navigate = vi.fn()
 function chat(snapshot = data, selected = route, phase: 'ready' | 'disconnected' = 'ready') {
-  return <WorkerChat data={snapshot} route={selected} navigate={navigate} transportPhase={phase} />
+  return <>
+    <WorkerNavigation data={snapshot} route={selected} navigate={navigate} />
+    <WorkerChat data={snapshot} route={selected} transportPhase={phase} />
+  </>
 }
+function openWorkerPicker() {
+  fireEvent.click(screen.getByRole('button', { name: /^Worker:/ }))
+  return screen.getByRole('complementary', { name: 'Workers' })
+}
+
 beforeEach(() => {
   clearWorkerChatRetention(); vi.clearAllMocks()
   window.history.replaceState(null, '', '/')
@@ -30,9 +38,9 @@ describe('exact worker Chat', () => {
   it('shows the authoritative terminal summary in a lost worker row', () => {
     const summary = 'original host failure: native group unavailable'
     render(chat({ ...data, actors: [{ ...actor, lifecycle: 'lost', terminal: { kind: 'failed', summary } }] }))
-    const workers = screen.getByRole('complementary', { name: 'Workers' })
+    const workers = openWorkerPicker()
     expect(within(workers).getByText(summary)).toBeVisible()
-    expect(within(workers).getByText('model · lost')).toBeVisible()
+    expect(within(workers).getByText('Model · lost')).toBeVisible()
   })
 
   it.each(['retired', 'lost'])('loads durable history for an initially %s worker and after reload', async lifecycle => {
@@ -76,6 +84,7 @@ describe('exact worker Chat', () => {
     expect(screen.getByText(/no retained conversation association/)).toBeVisible()
     expect(readHistoryPage).not.toHaveBeenCalled()
     expect(navigate).not.toHaveBeenCalled()
+    openWorkerPicker()
     const replacementLink = screen.getByRole('link', { name: '/root/worker', current: false })
     expect(new URL(replacementLink.getAttribute('href')!).searchParams.get('incarnation')).toBe('two')
     const oldLink = screen.getByRole('link', { name: '/root/worker', current: 'page' })
@@ -140,7 +149,9 @@ describe('exact worker Chat', () => {
     render(chat({ ...data, actors: [actor, child], timeline: [...data.timeline, { ...data.timeline[0]!, id: 'child-head', nodeId: 'child' }] }))
     await screen.findByText('Messages for head')
     expect(readHistoryPage).toHaveBeenCalledTimes(1)
-    const link = screen.getByRole('link', { name: '/root/child' })
+    const list = openWorkerPicker()
+    expect(screen.getByRole('searchbox', { name: 'Find worker' })).toHaveFocus()
+    const link = within(list).getByRole('link', { name: '/root/child' })
     const url = new URL(link.getAttribute('href')!)
     expect(url.searchParams.get('run')).toBe('run'); expect(url.searchParams.get('incarnation')).toBe('child')
     // Cancel jsdom's navigation only after observing React's modifier handling.
@@ -151,12 +162,12 @@ describe('exact worker Chat', () => {
     fireEvent.click(link); expect(navigate).toHaveBeenCalledWith(expect.objectContaining({ selection: { kind: 'actor', identity: childIdentity } }))
   })
   it('does not fetch workflow actors, unselected Chats or invalid routes and preserves composer children', () => {
-    const mounted = render(<WorkerChat data={{ ...data, actors: [{ ...actor, kind: 'workflow' }] }} route={route} navigate={navigate} transportPhase="ready"><p>Composer from App</p></WorkerChat>)
+    const mounted = render(<WorkerChat data={{ ...data, actors: [{ ...actor, kind: 'workflow' }] }} route={route} transportPhase="ready" composer={<p>Composer from App</p>} />)
     expect(screen.getByText(/Workflow actors have no model exchange/)).toBeVisible()
     expect(screen.getByText('Composer from App')).toBeVisible()
     mounted.rerender(chat(data, { ...route, selection: { kind: 'none' } }))
     expect(screen.getByText(/Select a worker/)).toBeVisible()
-    mounted.rerender(<WorkerChat data={data} route={route} navigate={navigate} transportPhase="ready" issue="Malformed exact link" />)
+    mounted.rerender(<WorkerChat data={data} route={route} transportPhase="ready" issue="Malformed exact link" />)
     expect(screen.getByRole('alert')).toHaveTextContent('Malformed exact link')
     expect(readHistoryPage).not.toHaveBeenCalled()
   })
@@ -191,7 +202,7 @@ describe('exact worker Chat', () => {
   })
   it('keeps fetched retired history when refresh fails and retries protected history', async () => {
     const expired = vi.fn()
-    render(<WorkerChat data={{ ...data, actors: [{ ...actor, lifecycle: 'retired' }] }} route={route} navigate={navigate} transportPhase="ready" onAuthExpired={expired} />)
+    render(<WorkerChat data={{ ...data, actors: [{ ...actor, lifecycle: 'retired' }] }} route={route} transportPhase="ready" onAuthExpired={expired} />)
     await screen.findByText('Messages for head')
     vi.mocked(readHistoryPage).mockRejectedValueOnce(new HistoryReadError('Sign in again', 'authentication'))
     fireEvent.click(screen.getByRole('button', { name: 'Refresh messages' }))
@@ -203,13 +214,35 @@ describe('exact worker Chat', () => {
   it('bounds the worker list and exposes retired workers without requesting their histories', () => {
     const actors = Array.from({ length: 205 }, (_, index) => ({ ...actor, id: String(index), name: `/worker/${index}`, incarnation: String(index), lifecycle: index < 100 ? 'retired' : 'running' }))
     render(chat({ ...data, actors }, { ...route, selection: { kind: 'none' } }))
-    const list = screen.getByRole('complementary', { name: 'Workers' })
+    const list = openWorkerPicker()
     expect(within(list).getAllByRole('link')).toHaveLength(100)
     fireEvent.click(screen.getByRole('button', { name: 'Next workers' }))
     expect(within(list).getAllByRole('link')).toHaveLength(100)
     fireEvent.change(screen.getByRole('searchbox', { name: 'Find worker' }), { target: { value: 'retired' } })
     expect(within(list).getAllByRole('link')).toHaveLength(100)
     expect(readHistoryPage).not.toHaveBeenCalled()
+  })
+  it('searches displayed conversation names and distinguishes identically named workers', () => {
+    const root = { ...identity, actor: '/root' }
+    const other = { ...identity, actor: '/root/other' }
+    render(<WorkerNavigation data={{ ...data, actors: [
+      { ...actor, id: actorIdentityKey(root), name: root.actor },
+      { ...actor, displayLabel: 'Research' },
+      { ...actor, id: actorIdentityKey(other), name: other.actor, displayLabel: 'Research' },
+    ] }} route={route} navigate={navigate} root={root} />)
+
+    const list = openWorkerPicker()
+    const search = within(list).getByRole('searchbox', { name: 'Find worker' })
+    expect(search).toHaveFocus()
+    fireEvent.change(search, { target: { value: 'Main chat' } })
+    expect(within(list).getByRole('link', { name: 'Main chat · /root' })).toBeVisible()
+    expect(within(list).getAllByRole('link')).toHaveLength(1)
+    fireEvent.change(search, { target: { value: 'Research' } })
+    expect(within(list).getByRole('link', { name: 'Research · /root/worker' })).toHaveAttribute('aria-current', 'page')
+    fireEvent.click(within(list).getByRole('link', { name: 'Research · /root/other' }))
+    expect(navigate).toHaveBeenCalledWith({ ...route, selection: { kind: 'actor', identity: other } })
+    expect(screen.getByRole('button', { name: 'Worker: Research · /root/worker' })).toHaveFocus()
+    expect(screen.queryByRole('complementary', { name: 'Workers' })).toBeNull()
   })
   it('searches displayed run values and jumps to the selected exact worker page', () => {
     const actors = Array.from({ length: 205 }, (_, index) => {
@@ -221,7 +254,7 @@ describe('exact worker Chat', () => {
     const selectedRoute = { ...route, selection: { kind: 'actor' as const, identity: selectedIdentity } }
     render(chat({ ...data, actors }, selectedRoute))
 
-    const list = screen.getByRole('complementary', { name: 'Workers' })
+    const list = openWorkerPicker()
     fireEvent.change(screen.getByRole('searchbox', { name: 'Find worker' }), { target: { value: 'run-150' } })
     expect(within(list).getByRole('link', { name: selected.name })).toBeVisible()
     expect(within(list).queryByRole('link', { name: actors[0]!.name })).toBeNull()
@@ -247,7 +280,7 @@ describe('exact worker Chat', () => {
     const url = window.location.href
     render(chat({ ...data, actors }, unavailableRoute))
 
-    const list = screen.getByRole('complementary', { name: 'Workers' })
+    const list = openWorkerPicker()
     const search = screen.getByRole('searchbox', { name: 'Find worker' })
     fireEvent.change(search, { target: { value: 'run-' } })
     fireEvent.click(within(list).getByRole('button', { name: 'Next workers' }))

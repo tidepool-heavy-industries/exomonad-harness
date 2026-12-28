@@ -24,7 +24,7 @@ export function SessionScreen({ authentication, authenticationAvailable, authent
           onChange={(event) => setSecret(event.target.value)} />
         <button type="submit" disabled={!secret || checking}>Sign in</button>
       </form>}
-      <button type="button" onClick={() => void checkSession()} disabled={checking}>
+      <button type="button" className="session-recheck" onClick={() => void checkSession()} disabled={checking}>
         {checking ? 'Checking…' : 'Retry session check'}
       </button>
     </main>
@@ -32,27 +32,36 @@ export function SessionScreen({ authentication, authenticationAvailable, authent
 }
 
 const sessionOptionsId = 'session-options'
+const connections: Record<TransportPhase, string> = {
+  connecting: 'Connecting',
+  awaiting_snapshot: 'Waiting for snapshot',
+  ready: 'Connected',
+  resync: 'Refreshing snapshot',
+  disconnected: 'Disconnected',
+}
 
 export function SessionBar({ authentication, transportPhase, checking, signOut, checkSession, failure, children }: { authentication?: AuthenticationMode; transportPhase: TransportPhase; checking: boolean; signOut: () => Promise<void>; checkSession: () => Promise<void>; failure: string; children?: ReactNode }) {
-  return <>
-    <section className="session-bar" aria-label="Browser session">
-      <span role="status" className="session-connection" data-online={transportPhase === 'ready'}>
-        <span>{transportPhase === 'ready' ? 'Connected' : transportPhase}</span>
-      </span>
-      <button type="button" aria-label="Session options" {...{ popovertarget: sessionOptionsId }}>Session</button>
+  const connection = connections[transportPhase]
+  return <section className="session-bar" aria-label="Browser session">
+      <span role="status" className="visually-hidden">{connection}</span>
+      {failure && <span role="alert" className="visually-hidden">{failure}</span>}
+      <button type="button" className="header-action session-trigger" aria-label={failure ? 'Session issue, session options' : 'Session options'}
+        title={failure || connection} data-online={transportPhase === 'ready'} data-alert={Boolean(failure)}
+        {...{ popovertarget: sessionOptionsId }}>{failure ? 'Session issue' : 'Session'}</button>
       <div id={sessionOptionsId} {...{ popover: 'auto' }} className="options-panel session-actions">
         <div className="toolbar"><strong>Session</strong>
           <button type="button" {...{ popovertarget: sessionOptionsId, popovertargetaction: 'hide' }}>Close</button>
         </div>
-        <p className="hint">Session authenticated{authentication === 'tailscale' ? ' · Tailscale' : authentication === 'disabled' ? ' · No browser authentication' : ''}</p>
+        <p className="hint">{connection}{authentication === 'tailscale' ? ' · Tailscale' : authentication === 'disabled' ? ' · No browser authentication' : ''}</p>
+        {failure && <p className="session-error">{failure}</p>}
         {children}
         <div className="session-buttons">
           <button type="button" onClick={() => void checkSession()} disabled={checking}>Recheck session</button>
           {authentication === 'secret' && <button type="button" onClick={() => void signOut()} disabled={checking}>Sign out</button>}
         </div>
-        <p className="hint">Go to a view with <kbd>g</kbd> followed by its shortcut. Tree (t), Chat or Command (c), Timeline (l), Inbox (i).</p>
+        <details><summary>Keyboard shortcuts</summary>
+          <p className="hint">Press <kbd>g</kbd>, then <kbd>h</kbd> for Chat, <kbd>t</kbd> for Tree, <kbd>l</kbd> for Timeline, or <kbd>i</kbd> for Inbox. Press <kbd>g</kbd>, then <kbd>c</kbd> for Command in standalone mode.</p>
+        </details>
       </div>
     </section>
-    {failure && <p className="session-error" role="alert">{failure}</p>}
-  </>
 }
