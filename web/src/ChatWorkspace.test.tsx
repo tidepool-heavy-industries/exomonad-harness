@@ -122,3 +122,17 @@ it('joins an already rendered exact input when its authoritative inclusion statu
   mounted.rerender(<App data={data} pendingCommands={[input]} />)
   await waitFor(() => expect(document.querySelector(`[data-local-operation-id="${operationId}"]`)).toBeNull())
 })
+
+it('keeps refused text readable but offers editing only while this worker accepts drafts', async () => {
+  vi.stubGlobal('fetch', vi.fn(async () => response([])))
+  const refused: BrowserCommandRecord = {
+    hostRun: target.run, submission: input.submission, authority: 'receipt', state: 'refused',
+    receipt: { commandId: operationId, target, outcome: 'refused', reason: 'Refused by host' },
+  }
+  const view = render(<App data={data} pendingCommands={[refused]} />)
+  expect(await screen.findByRole('button', { name: 'Edit message' })).toBeVisible()
+  const retired: HarnessViewModel = { ...data, actors: data.actors?.map(actor => ({ ...actor, lifecycle: 'retired' })) }
+  view.rerender(<App data={retired} pendingCommands={[refused]} />)
+  expect(screen.getByText('Equal text')).toBeVisible()
+  expect(screen.queryByRole('button', { name: 'Edit message' })).toBeNull()
+})

@@ -1,6 +1,6 @@
 import CommandView from './CommandView'
 import { Empty } from './view-controls'
-import { ActorComposer, ActorControlPanel, OutgoingInputs } from './ActorControls'
+import { acceptsDraft, ActorComposer, ActorControlPanel, OutgoingInputs } from './ActorControls'
 import HostOperations from './HostOperations'
 import TimelineView from './TimelineView'
 import ConversationTreeView from './ConversationTreeView'
@@ -232,7 +232,7 @@ export default function App({ sessionBar, data, onHostCommand, onDemoCommand, on
         {route.screen === 'timeline' && timeline}
         {showInbox && <InboxView {...{ inbox, endpoints, endpointNodes, endpointActors, link, route, navigate, setPage }} />}
         {route.screen === 'chat' && <WorkerChat data={data} route={route} navigate={navigate} transportPhase={transportPhase} issue={issue} onAuthExpired={onAuthExpired}
-          outgoing={<OutgoingInputs records={selectedCommands} />}
+          outgoing={<OutgoingInputs records={selectedCommands} editable={acceptsDraft(resolved.actor, Boolean(issue || resolved.missing))} />}
           composer={<ActorComposer onRetry={onRetry} key={selectedIdentity ?? 'none'} data={data} route={route} unavailable={Boolean(issue || resolved.missing)} ready={transportPhase === 'ready'} onHostCommand={onHostCommand} operations={selectedCommands} />} >
           <ActorControlPanel key={selectedIdentity ?? 'none'} data={data} route={route} unavailable={Boolean(issue || resolved.missing)} ready={transportPhase === 'ready'} onHostCommand={onHostCommand} />
           <details className="actor-operation-details"><summary>Host operations</summary>

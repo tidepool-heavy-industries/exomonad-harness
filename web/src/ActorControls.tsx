@@ -11,13 +11,17 @@ import { resolveSelection } from './selectors'
 import { actorDraftKey, useDraft } from './drafts'
 import { inputStatus, inputIsIncluded, receiptText } from './command-presentation'
 
+export function acceptsDraft(actor: ReturnType<typeof resolveSelection>['actor'], unavailable: boolean) {
+  return Boolean(actor && !unavailable && ['running', 'waiting'].includes(actor.lifecycle))
+}
+
 function actorControls(data: HarnessViewModel, route: RouteState, unavailable: boolean, ready: boolean, submit?: SubmitHostCommand) {
   const actor = resolveSelection(data, route.selection).actor;
   const target = route.selection.kind === 'actor' ? route.selection.identity : undefined;
-  const enabled = Boolean(target && actor && !unavailable && actor.run === data.hostRun && ready && submit && ['running', 'waiting'].includes(actor.lifecycle));
+  const enabled = Boolean(target && actor && acceptsDraft(actor, unavailable) && actor.run === data.hostRun && ready && submit);
   return { actor, target, enabled };
 }
-export function OutgoingInputs({ records }: { records: readonly BrowserCommandRecord[] }) {
+export function OutgoingInputs({ records, editable }: { records: readonly BrowserCommandRecord[]; editable: boolean }) {
   const inputs = records.filter(record => record.submission.command.action === 'input' && !inputIsIncluded(record));
   return inputs.length ? <section className="outgoing-inputs" aria-label="Outgoing messages"><div role="list">
     {inputs.map(record => <div key={operationKey(record)} data-conversation-row={operationKey(record)} data-local-operation-id={record.submission.operation_id}>
@@ -30,7 +34,7 @@ export function OutgoingInputs({ records }: { records: readonly BrowserCommandRe
         {record.receipt && <p>{receiptText(record.receipt).title}: {receiptText(record.receipt).detail}</p>}
       </>}>
         <MessageContent text={record.submission.command.action === 'input' ? record.submission.command.text : ''} label="outgoing message" format="plain" />
-        <InputDeliveryActions record={record} />
+        {editable && <InputDeliveryActions record={record} />}
       </MessagePresentation>
     </div>)}
   </div></section> : null;
@@ -98,7 +102,7 @@ export function ActorComposer({ data, route, unavailable, ready, onHostCommand, 
         <button className="composer-collapse" type="button" aria-expanded={!compact} aria-controls="actor-composer-body" onClick={() => setReadingMode(true)}>Read conversation</button>
       </div>
       <textarea ref={messageInput} id="actor-message" rows={1} placeholder={target ? `Message ${target.actor}` : 'Choose a worker to send a message'} value={draft.text} onChange={event => draft.setText(event.target.value)}
-        disabled={!target || !actor || unavailable || !['running', 'waiting'].includes(actor.lifecycle)}
+        disabled={!target || !acceptsDraft(actor, unavailable)}
         aria-describedby="actor-message-hint" onCompositionStart={() => { composing.current = true; }}
         onCompositionEnd={() => { composing.current = false; }} onKeyDown={event => {
           if (event.key === 'Enter' && (event.ctrlKey || event.metaKey) && !event.altKey && !composing.current
