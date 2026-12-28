@@ -87,6 +87,32 @@ it('preserves exact multiline drafts and ignores composition Enter before explic
   expect(textarea).toHaveValue('')
 })
 
+it('keeps typing and a quiet draft save inside the composer with loaded conversation rows', async () => {
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue(response([entry('1', { target, operationId, envelopeId: envelope })])))
+  const serialization = vi.spyOn(JSON, 'stringify')
+  const publicationKeys = () => serialization.mock.calls.filter(([value]) => Array.isArray(value) && value[0] === 'publication')
+  try {
+    render(<App data={data} onHostCommand={vi.fn()} />)
+    await waitFor(() => expect(document.querySelector('[data-sequence="1"]')).not.toBeNull())
+    expect(publicationKeys().length).toBeGreaterThan(0)
+    serialization.mockClear()
+    vi.useFakeTimers()
+    const textarea = screen.getByRole<HTMLTextAreaElement>('textbox', { name: /^Message / })
+    textarea.focus()
+    fireEvent.change(textarea, { target: { value: 'Draft λ\nwith selection' } })
+    textarea.setSelectionRange(6, 7, 'backward')
+    expect(publicationKeys()).toHaveLength(0)
+    act(() => { vi.advanceTimersByTime(200) })
+    expect(publicationKeys()).toHaveLength(0)
+    expect(textarea).toHaveFocus()
+    expect(textarea.value).toBe('Draft λ\nwith selection')
+    expect([textarea.selectionStart, textarea.selectionEnd, textarea.selectionDirection]).toEqual([6, 7, 'backward'])
+  } finally {
+    vi.useRealTimers()
+    serialization.mockRestore()
+  }
+})
+
 it('joins an already rendered exact input when its authoritative inclusion status arrives later', async () => {
   vi.stubGlobal('fetch', vi.fn().mockResolvedValue(response([entry('1', { target, operationId, envelopeId: envelope })])))
   const local: BrowserCommandRecord = { ...input, authority: 'local', state: 'queued', envelopeId: undefined, inputObservation: undefined }

@@ -24,21 +24,25 @@ export function inputStatus(record: BrowserCommandRecord): string {
       return 'Included in a model request · execution outcome unobserved';
     if (record.state === 'input_admitted' && record.receipt?.outcome === 'admitted' && record.receipt.continuation?.state === 'refused')
       return `Message queued · ${continuationRefusalText(record.receipt.continuation.reason)}`;
-    if (record.state === 'input_admitted') return 'Host queued · request inclusion and execution unobserved';
+    if (record.state === 'input_admitted') return 'Queued';
     if (record.state === 'refused') return 'Host refused';
     if (record.state === 'unconfirmed') return 'Host outcome unconfirmed';
-    if (record.state === 'dispatching') return 'Host dispatching · input admission unobserved';
-    if (record.state === 'queued') return 'Host command queued · input admission unobserved';
+    if (record.state === 'dispatching') return 'Host dispatching';
+    if (record.state === 'queued') return 'Awaiting host admission';
   }
-  if (record.accepted) return 'Host command accepted · input admission unobserved';
-  if (record.send === 'sent') return 'Sent to host · input admission unobserved';
-  if (record.send === 'unknown') return 'Send outcome unknown · retained locally';
-  return 'Retained locally · input admission unobserved';
+  if (record.accepted) return 'Awaiting host admission';
+  if (record.send === 'sent') return 'Sent to host';
+  if (record.send === 'unknown') return 'Delivery unknown';
+  return 'Retained locally';
 }
 /** Inclusion is host evidence that an input left the pending queue, not an effect outcome. */
 export function inputIsIncluded(record: BrowserCommandRecord): boolean {
   return (record.authority === 'status' || record.authority === 'receipt')
     && record.state === 'input_admitted' && record.inputObservation?.state === 'included';
+}
+
+export function inputWasRefused(record: BrowserCommandRecord): boolean {
+  return (record.authority === 'status' || record.authority === 'receipt') && record.state === 'refused';
 }
 
 function continuationRefusalText(reason: NonNullable<InferenceBlock['continuationRefusal']>): string {

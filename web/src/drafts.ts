@@ -1,18 +1,21 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useSyncExternalStore } from 'react';
 import type { HostActorIdentity } from './protocol';
 const prefix = 'harness.draft.v1:';
 export const demoDraftKey = 'demo';
 export function actorDraftKey(identity: HostActorIdentity): string { return JSON.stringify([identity.run, identity.actor, identity.incarnation]); }
 type Draft = {
-  text: string;
-  lastSubmitted: string;
-  error?: string;
+  readonly text: string;
+  readonly lastSubmitted: string;
+  readonly error?: string;
+  readonly focusRequested?: symbol;
 };
+const empty: Draft = { text: '', lastSubmitted: '' };
+const invalid: Draft = { ...empty, error: 'Invalid draft context.' };
 const memory = new Map<string, Draft>();
 let cleared = false;
-const listeners = new Set<() => void>();
+const listeners = new Map<string, Set<() => void>>();
 const timers = new Map<string, ReturnType<typeof setTimeout>>();
-const notify = () => listeners.forEach(listener => listener());
+const notify = (key: string) => listeners.get(key)?.forEach(listener => listener());
 function validKey(key: string): boolean {
   if (key === demoDraftKey)
     return true;
@@ -25,12 +28,12 @@ function validKey(key: string): boolean {
   }
 }
 export function readDraft(key: string): Draft {
-  if (!validKey(key))
-    return { text: '', lastSubmitted: '', error: 'Invalid draft context.' };
   const existing = memory.get(key);
   if (existing)
     return existing;
-  let draft: Draft = { text: '', lastSubmitted: '' };
+  if (!validKey(key))
+    return invalid;
+  let draft = empty;
   try {
     const raw = cleared ? null : sessionStorage.getItem(prefix + key);
     if (raw) {
@@ -41,7 +44,7 @@ export function readDraft(key: string): Draft {
     }
   }
   catch {
-    draft.error = 'Draft storage is unavailable or invalid. Text remains in this tab while it is open.';
+    draft = { ...empty, error: 'Draft storage is unavailable or invalid. Text remains in this tab while it is open.' };
   }
   memory.set(key, draft);
   return draft;
@@ -49,26 +52,41 @@ export function readDraft(key: string): Draft {
 function persistDraft(key: string): void {
   const draft = memory.get(key);
   if (!draft) return;
+  let error: string | undefined;
   try {
     sessionStorage.setItem(prefix + key, JSON.stringify({ key, text: draft.text, lastSubmitted: draft.lastSubmitted }));
-    memory.set(key, { ...draft, error: undefined });
   } catch {
-    memory.set(key, { ...draft, error: 'Draft could not be saved. Text remains in this tab while it is open.' });
+    error = 'Draft could not be saved. Text remains in this tab while it is open.';
   }
-  notify();
+  if (error !== draft.error) {
+    memory.set(key, { ...draft, error });
+    notify(key);
+  }
 }
-export function writeDraft(key: string, text: string, lastSubmitted = readDraft(key).lastSubmitted): void {
-  if (!validKey(key))
-    return;
-  memory.set(key, { text, lastSubmitted, error: readDraft(key).error });
+function updateDraft(key: string, draft: Draft): void {
+  memory.set(key, draft);
   const timer = timers.get(key);
-  if (timer)
+  if (timer !== undefined)
     clearTimeout(timer);
   timers.set(key, setTimeout(() => {
     timers.delete(key);
     persistDraft(key);
   }, 200));
-  notify();
+  notify(key);
+}
+export function writeDraft(key: string, text: string, lastSubmitted?: string): void {
+  const previous = readDraft(key);
+  lastSubmitted ??= previous.lastSubmitted;
+  if (previous === invalid || (previous.text === text && previous.lastSubmitted === lastSubmitted)) return;
+  updateDraft(key, { ...previous, text, lastSubmitted });
+}
+
+/** An explicit edit uses the operation's original text when the composer is empty. */
+export function editEmptyDraft(key: string, text: string): boolean {
+  const previous = readDraft(key);
+  if (previous === invalid || previous.text !== '') return false;
+  updateDraft(key, { ...previous, text, focusRequested: Symbol() });
+  return true;
 }
 /** Called only after confirmed deliberate signout, never on transport loss. */
 export function clearDrafts(): void {
@@ -84,7 +102,7 @@ export function clearDrafts(): void {
     }
   }
   catch { /* Memory still clears on deliberate signout. */ }
-  notify();
+  listeners.forEach((_, key) => notify(key));
 }
 function flushPendingDrafts(): void {
   const pending = [...timers.keys()];
@@ -92,21 +110,28 @@ function flushPendingDrafts(): void {
   timers.clear();
   pending.forEach(persistDraft);
 }
+function subscribeDraft(key: string, listener: () => void): () => void {
+  if (listeners.size === 0) window.addEventListener('pagehide', flushPendingDrafts);
+  let scoped = listeners.get(key);
+  if (!scoped) {
+    scoped = new Set();
+    listeners.set(key, scoped);
+  }
+  scoped.add(listener);
+  return () => {
+    scoped.delete(listener);
+    if (scoped.size === 0) listeners.delete(key);
+    if (listeners.size === 0) {
+      flushPendingDrafts();
+      window.removeEventListener('pagehide', flushPendingDrafts);
+    }
+  };
+}
+
 export function useDraft(key?: string) {
-  const [, update] = useState(0);
-  useEffect(() => {
-    const listener = () => update(value => value + 1);
-    if (listeners.size === 0) window.addEventListener('pagehide', flushPendingDrafts);
-    listeners.add(listener);
-    return () => {
-      listeners.delete(listener);
-      if (listeners.size === 0) {
-        flushPendingDrafts();
-        window.removeEventListener('pagehide', flushPendingDrafts);
-      }
-    };
-  }, []);
-  const draft = key ? readDraft(key) : { text: '', lastSubmitted: '' };
+  const subscribe = useCallback((listener: () => void) => key === undefined ? () => {} : subscribeDraft(key, listener), [key]);
+  const snapshot = useCallback(() => key === undefined ? empty : readDraft(key), [key]);
+  const draft = useSyncExternalStore(subscribe, snapshot);
   return {
     ...draft, setText: (text: string) => {
       if (key)
@@ -115,7 +140,7 @@ export function useDraft(key?: string) {
       if (!key) return;
       writeDraft(key, '', lastSubmitted);
       const timer = timers.get(key);
-      if (timer) clearTimeout(timer);
+      if (timer !== undefined) clearTimeout(timer);
       timers.delete(key);
       persistDraft(key);
     }, restore: () => {

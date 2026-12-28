@@ -1,10 +1,19 @@
-import type { ReactNode } from 'react'
+import { useState, type ReactNode } from 'react'
 import type { TransportPhase, SubmitDemoCommand } from './client-contract'
-import type { useDraft } from './drafts'
+import { demoDraftKey, useDraft } from './drafts'
 
-export default function CommandView({ demo, sendDemo, onDemoCommand, transportPhase, demoLocalFeedback, demoFeedback, acceptedCommandIds, commandIds, timeline }: {
-  demo: ReturnType<typeof useDraft>; sendDemo: (text: string) => void; onDemoCommand?: SubmitDemoCommand; transportPhase: TransportPhase; demoLocalFeedback: string; demoFeedback?: string; acceptedCommandIds: readonly string[]; commandIds: ReadonlySet<string>; timeline: ReactNode
+export default function CommandView({ onDemoCommand, transportPhase, demoFeedback, acceptedCommandIds, commandIds, timeline }: {
+  onDemoCommand?: SubmitDemoCommand; transportPhase: TransportPhase; demoFeedback?: string; acceptedCommandIds: readonly string[]; commandIds: ReadonlySet<string>; timeline: ReactNode
 }) {
+  const demo = useDraft(demoDraftKey)
+  const [demoLocalFeedback, setDemoLocalFeedback] = useState('')
+  const sendDemo = (text: string) => {
+    if (transportPhase !== 'ready' || !text.trim()) return
+    const result = onDemoCommand?.(text)
+    if (!result) return
+    setDemoLocalFeedback(result.kind === 'blocked' ? result.reason : 'Sent to the demo channel. Server results appear in activity.')
+    if (result.kind === 'sent') demo.submitted(text)
+  }
   return <section>
           <h2>Send a command</h2>
           <p className="hint">Standalone deterministic demo · sending is separate from server acceptance and completion.</p>

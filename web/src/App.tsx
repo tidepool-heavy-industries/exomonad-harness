@@ -5,7 +5,7 @@ import HostOperations from './HostOperations'
 import TimelineView from './TimelineView'
 import ConversationTreeView from './ConversationTreeView'
 import InboxView from './InboxView'
-import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import NodeWindow from './NodeWindow';
 import WorkerChat from './WorkerChat';
 import ActiveWorkerTree from './ActiveWorkerTree';
@@ -15,8 +15,7 @@ import type { BrowserCommandRecord } from './pending-commands';
 import type { HarnessViewModel } from './view-model';
 import type { Screen, Selection, SubmitHostCommand, RetryHostCommand, SubmitDemoCommand, TransportPhase } from './client-contract';
 import { createViewSelector, orderConversationTree, pageRows, resolveSelection, needsActivityClock } from './selectors';
-import { demoDraftKey, useDraft } from './drafts';
-import { routeUrl, useRoute } from './navigation';
+import { handleNavigationClick, routeUrl, useRoute } from './navigation';
 export type AppProps = {
   data: HarnessViewModel;
   onHostCommand?: SubmitHostCommand;
@@ -31,12 +30,24 @@ export type AppProps = {
 const screenNames: Record<Screen, string> = { tree: 'Tree', timeline: 'Timeline', inbox: 'Inbox', command: 'Command', chat: 'Chat' };
 const identityOf = (actor: NonNullable<HarnessViewModel['actors']>[number]): HostActorIdentity => ({ run: actor.run, actor: actor.name, incarnation: actor.incarnation });
 const sameSelection = (left: Selection, right: Selection) => JSON.stringify(left) === JSON.stringify(right);
-export default function App({ data, onHostCommand, onDemoCommand, onRetry, transportPhase = 'ready', pendingCommands = [], acceptedCommandIds = [], demoFeedback, onAuthExpired }: AppProps) {
+const emptyCommands: readonly BrowserCommandRecord[] = [];
+const emptyTimeline: HarnessViewModel['timeline'] = [];
+const emptyInbox: HarnessViewModel['inbox'] = [];
+export default function App({ data, onHostCommand, onDemoCommand, onRetry, transportPhase = 'ready', pendingCommands = emptyCommands, acceptedCommandIds = [], demoFeedback, onAuthExpired }: AppProps) {
   const { route, issue, navigate } = useRoute();
   const resolved = useMemo(() => resolveSelection(data, route.selection), [data.actors, data.nodes, route.selection]);
-  const selector = useMemo(() => createViewSelector(), []);
-  const view = useMemo(() => selector(data, route.selection, route.global, route.messageFilters), [selector, data, route.selection, route.global, route.messageFilters]);
   const embedded = data.hostRun !== undefined;
+  const showDemo = route.screen === 'command' && !embedded;
+  const showActivity = route.screen === 'timeline' || showDemo;
+  const showInbox = route.screen === 'inbox';
+  const showStandaloneTree = route.screen === 'tree' && !embedded;
+  const showChat = route.screen === 'chat' && embedded;
+  const selector = useMemo(() => createViewSelector(), []);
+  const view = useMemo(() => showActivity || showInbox ? selector({ ...data,
+    timeline: showActivity ? data.timeline : emptyTimeline,
+    inbox: showInbox ? data.inbox : emptyInbox,
+  }, route.selection, route.global, route.messageFilters) : undefined,
+  [selector, data, route.selection, route.global, route.messageFilters, showActivity, showInbox]);
   const screens = useMemo<Screen[]>(() => embedded ? ['tree', 'chat', 'timeline', 'inbox'] : ['tree', 'timeline', 'inbox', 'command'], [embedded]);
   const heading = useRef<HTMLHeadingElement>(null);
   const previousScreen = useRef(route.screen);
@@ -47,8 +58,6 @@ export default function App({ data, onHostCommand, onDemoCommand, onRetry, trans
   const [actorPage, setActorPage] = useState(0);
   const [allOperations, setAllOperations] = useState(false);
   const [now, setNow] = useState(() => Date.now());
-  const demo = useDraft(demoDraftKey);
-  const [demoLocalFeedback, setDemoLocalFeedback] = useState('');
   useEffect(() => {
     if (previousScreen.current !== route.screen) {
       heading.current?.focus();
@@ -68,9 +77,13 @@ export default function App({ data, onHostCommand, onDemoCommand, onRetry, trans
   useEffect(() => { setPage(0); setActorPage(0); }, [route.selection, route.global, route.messageFilters]);
   useEffect(() => { setAllOperations(false); }, [route.selection]);
   const searchTerm = search.toLowerCase();
-  const filteredTimeline = useMemo(() => searchTerm ? view.timeline.filter(item => `${item.label} ${item.id} ${item.detail ?? ''}`.toLowerCase().includes(searchTerm)) : view.timeline, [view.timeline, searchTerm]);
-  const activity = useMemo(() => pageRows(filteredTimeline, page, 50), [filteredTimeline, page]);
-  const activeVisible = (route.screen === 'timeline' || route.screen === 'command') && activity.rows.some(needsActivityClock);
+  const timelineRows = view?.timeline ?? emptyTimeline;
+  const activity = useMemo(() => {
+    if (!showActivity) return;
+    const rows = searchTerm ? timelineRows.filter(item => `${item.label} ${item.id} ${item.detail ?? ''}`.toLowerCase().includes(searchTerm)) : timelineRows;
+    return pageRows(rows, page, 50);
+  }, [showActivity, timelineRows, page, searchTerm]);
+  const activeVisible = activity?.rows.some(needsActivityClock);
   useEffect(() => {
     if (!activeVisible)
       return;
@@ -118,12 +131,7 @@ export default function App({ data, onHostCommand, onDemoCommand, onRetry, trans
   }, [route, embedded]);
   const link = useCallback((selection: Selection, label: string, screen = selection.kind === 'actor' && embedded ? 'chat' : route.screen) => {
     const next = { ...route, screen, selection, requestId: selection.kind === 'actor' ? undefined : route.requestId };
-    return <a href={routeUrl(next, new URL(window.location.href)).toString()} onClick={(event: MouseEvent<HTMLAnchorElement>) => {
-      if (event.button === 0 && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) {
-        event.preventDefault();
-        navigate(next);
-      }
-    }}>
+    return <a href={routeUrl(next, new URL(window.location.href)).toString()} onClick={event => handleNavigationClick(event, () => navigate(next))}>
       {label}
     </a>;
   }, [route, navigate, embedded]);
@@ -132,64 +140,57 @@ export default function App({ data, onHostCommand, onDemoCommand, onRetry, trans
     navigate({ ...route, requestId: undefined });
   }, [route, navigate]);
   const selectedDescription = route.selection.kind === 'actor' ? `${route.selection.identity.actor} · run ${route.selection.identity.run} · incarnation ${route.selection.identity.incarnation}` : route.selection.kind === 'conversation' ? `Conversation ${route.selection.conversationId}` : 'All contexts';
-  const orderedNodes = useMemo(() => orderConversationTree(data.nodes), [data.nodes]);
+  const orderedNodes = useMemo(() => showStandaloneTree ? orderConversationTree(data.nodes) : [], [showStandaloneTree, data.nodes]);
   const nodes = useMemo(() => searchTerm ? orderedNodes.filter(({ node }) => `${node.name} ${node.id}`.toLowerCase().includes(searchTerm)) : orderedNodes, [orderedNodes, searchTerm]);
   const conversations = useMemo(() => pageRows(nodes, page, 100), [nodes, page]);
-  const filteredActors = useMemo(() => (data.actors ?? []).filter(actor => !searchTerm || `${actor.name} ${actor.incarnation}`.toLowerCase().includes(searchTerm)), [data.actors, searchTerm]);
+  const filteredActors = useMemo(() => showStandaloneTree ? (data.actors ?? []).filter(actor => !searchTerm || `${actor.name} ${actor.incarnation}`.toLowerCase().includes(searchTerm)) : [], [showStandaloneTree, data.actors, searchTerm]);
   const actors = useMemo(() => pageRows(filteredActors, actorPage, 100), [filteredActors, actorPage]);
-  const filteredInbox = useMemo(() => searchTerm ? view.inbox.filter(item => `${item.message} ${item.sender} ${item.recipient ?? ''}`.toLowerCase().includes(searchTerm)) : view.inbox, [view.inbox, searchTerm]);
+  const inboxRows = view?.inbox ?? emptyInbox;
+  const filteredInbox = useMemo(() => searchTerm ? inboxRows.filter(item => `${item.message} ${item.sender} ${item.recipient ?? ''}`.toLowerCase().includes(searchTerm)) : inboxRows, [inboxRows, searchTerm]);
   const inbox = useMemo(() => pageRows(filteredInbox, page, 50), [filteredInbox, page]);
-  const endpoints = useMemo(() => [...new Set(['/operator', ...data.inbox.flatMap(item => [item.sender, ...(item.recipient ? [item.recipient] : [])])])].sort(), [data.inbox]);
+  const endpoints = useMemo(() => showInbox ? [...new Set(['/operator', ...data.inbox.flatMap(item => [item.sender, ...(item.recipient ? [item.recipient] : [])])])].sort() : [], [showInbox, data.inbox]);
   const endpointNodes = useMemo(() => {
     const index = new Map<string, HarnessViewModel['nodes']>();
-    for (const node of data.nodes) {
+    for (const node of showInbox ? data.nodes : []) {
       const rows = index.get(node.name) ?? [];
       rows.push(node);
       index.set(node.name, rows);
     }
     return index;
-  }, [data.nodes]);
+  }, [showInbox, data.nodes]);
   const endpointActors = useMemo(() => {
     const index = new Map<string, NonNullable<HarnessViewModel['actors']>>();
-    for (const actor of data.actors ?? []) {
+    for (const actor of showInbox ? data.actors ?? [] : []) {
       const rows = index.get(actor.name) ?? [];
       rows.push(actor);
       index.set(actor.name, rows);
     }
     return index;
-  }, [data.actors]);
-  const requestIndex = useMemo(() => new Map(data.timeline.filter(item => item.kind === 'request').map(item => [item.id, item])), [data.timeline]);
-  const commandIds = useMemo(() => new Set(data.timeline.flatMap(item => item.commandId ? [item.commandId] : [])), [data.timeline]);
-  const sendDemo = (text: string) => {
-    if (transportPhase !== 'ready' || !text.trim())
-      return;
-    const result = onDemoCommand?.(text);
-    if (!result) return;
-    setDemoLocalFeedback(result.kind === 'blocked' ? result.reason : 'Sent to the demo channel; server result remains separate.');
-    if (result.kind === 'sent')
-      demo.submitted(text);
-  };
-  const timeline = <TimelineView {...{ activity, now, inspect, link, setPage }} />;
-  const tree = <ConversationTreeView {...{ actors, conversations, link, inspect, route, setPage, setActorPage }} />;
-  const inboxScreen = <InboxView {...{ inbox, endpoints, endpointNodes, endpointActors, link, route, navigate, setPage }} />;
+  }, [showInbox, data.actors]);
+  const commandIds = useMemo(() => new Set(showDemo ? data.timeline.flatMap(item => item.commandId ? [item.commandId] : []) : []), [showDemo, data.timeline]);
+  const timeline = activity && <TimelineView {...{ activity, now, inspect, link, setPage }} />;
   const selectedIdentity = route.selection.kind === 'actor' ? actorIdentityKey(route.selection.identity) : undefined;
   const showAllOperations = allOperations || !selectedIdentity;
-  const chatCommands = pendingCommands.filter(record => showAllOperations || actorIdentityKey(record.submission.command.target) === selectedIdentity);
-  const chatCommandIds = new Set(chatCommands.map(record => canonicalOperationId(record.submission.operation_id)));
-  const chatReceipts = (data.commandReceipts ?? []).filter(receipt => showAllOperations || (receipt.target ? actorIdentityKey(receipt.target) === selectedIdentity : isOperationId(receipt.commandId) && chatCommandIds.has(canonicalOperationId(receipt.commandId))));
-  const inspected = route.requestId ? requestIndex.get(route.requestId) : undefined;
+  const selectedCommands = useMemo(() => showChat && selectedIdentity !== undefined
+    ? pendingCommands.filter(record => actorIdentityKey(record.submission.command.target) === selectedIdentity) : emptyCommands,
+  [showChat, selectedIdentity, pendingCommands]);
+  const chatCommands = showChat && showAllOperations ? pendingCommands : selectedCommands;
+  const chatReceipts = useMemo(() => {
+    if (!showChat) return [];
+    if (showAllOperations) return data.commandReceipts ?? [];
+    const ids = new Set(selectedCommands.map(record => canonicalOperationId(record.submission.operation_id)));
+    return (data.commandReceipts ?? []).filter(receipt => receipt.target ? actorIdentityKey(receipt.target) === selectedIdentity
+      : isOperationId(receipt.commandId) && ids.has(canonicalOperationId(receipt.commandId)));
+  }, [showChat, showAllOperations, selectedCommands, selectedIdentity, data.commandReceipts]);
+  const inspected = useMemo(() => route.requestId ? data.timeline.find(item => item.kind === 'request' && item.id === route.requestId) : undefined,
+    [route.requestId, data.timeline]);
   return <div className={`harness${route.screen === 'chat' ? ' is-chat' : ''}`}>
     <a className="skip-link" href="#main-content">Skip to content</a>
     <header className="top">
       <span className="brand">Harness <span className="hint">/ operator</span>
       </span>
       <nav className="tabs" aria-label="Views">
-        {screens.map(screen => <a className="tab" key={screen} href={routeUrl({ ...route, screen }, new URL(window.location.href)).toString()} aria-current={route.screen === screen ? 'page' : undefined} onClick={(event: MouseEvent<HTMLAnchorElement>) => {
-          if (event.button === 0 && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) {
-            event.preventDefault();
-            navigate({ ...route, screen });
-          }
-        }}>
+        {screens.map(screen => <a className="tab" key={screen} href={routeUrl({ ...route, screen }, new URL(window.location.href)).toString()} aria-current={route.screen === screen ? 'page' : undefined} onClick={event => handleNavigationClick(event, () => navigate({ ...route, screen }))}>
           {screenNames[screen]}
         </a>)}
       </nav>
@@ -230,12 +231,12 @@ export default function App({ data, onHostCommand, onDemoCommand, onRetry, trans
             }
           }}>Jump to selected</button>}
         </div>}
-        {route.screen === 'tree' && (embedded ? <ActiveWorkerTree data={data} route={route} navigate={navigate} /> : tree)}
+        {route.screen === 'tree' && (embedded ? <ActiveWorkerTree data={data} route={route} navigate={navigate} /> : <ConversationTreeView {...{ actors, conversations, link, inspect, route, setPage, setActorPage }} />)}
         {route.screen === 'timeline' && timeline}
-        {route.screen === 'inbox' && inboxScreen}
+        {showInbox && <InboxView {...{ inbox, endpoints, endpointNodes, endpointActors, link, route, navigate, setPage }} />}
         {route.screen === 'chat' && <WorkerChat data={data} route={route} navigate={navigate} transportPhase={transportPhase} issue={issue} onAuthExpired={onAuthExpired}
-          outgoing={<OutgoingInputs records={chatCommands.filter(record => selectedIdentity !== undefined && actorIdentityKey(record.submission.command.target) === selectedIdentity)} />}
-          composer={<ActorComposer onRetry={onRetry} key={route.selection.kind === 'actor' ? actorIdentityKey(route.selection.identity) : 'none'} data={data} route={route} unavailable={Boolean(issue || resolved.missing)} ready={transportPhase === 'ready'} onHostCommand={onHostCommand} operations={pendingCommands} />} >
+          outgoing={<OutgoingInputs records={selectedCommands} />}
+          composer={<ActorComposer onRetry={onRetry} key={selectedIdentity ?? 'none'} data={data} route={route} unavailable={Boolean(issue || resolved.missing)} ready={transportPhase === 'ready'} onHostCommand={onHostCommand} operations={selectedCommands} />} >
           <ActorControlPanel key={selectedIdentity ?? 'none'} data={data} route={route} unavailable={Boolean(issue || resolved.missing)} ready={transportPhase === 'ready'} onHostCommand={onHostCommand} />
           <details className="actor-operation-details"><summary>Host operations</summary>
           <section className="actor-operations" aria-label="Host operations">
@@ -246,7 +247,7 @@ export default function App({ data, onHostCommand, onDemoCommand, onRetry, trans
             {!chatCommands.length && !chatReceipts.length && <p className="hint">No operations retained for {showAllOperations ? 'this browser or host' : 'this exact actor'}.</p>}
           </section></details>
         </WorkerChat>}
-        {route.screen === 'command' && <CommandView {...{ demo, sendDemo, onDemoCommand, transportPhase, demoLocalFeedback, demoFeedback, acceptedCommandIds, commandIds, timeline }} />}
+        {showDemo && <CommandView {...{ onDemoCommand, transportPhase, demoFeedback, acceptedCommandIds, commandIds, timeline }} />}
       </>}{route.requestId && <NodeWindow requestId={route.requestId} conversationId={inspected?.nodeId} hostRun={data.hostRun} refreshKey={inspected?.historyRefreshKey} onAuthExpired={onAuthExpired} onClose={closeInspector} />}
     </main>
   </div>;
