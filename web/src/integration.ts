@@ -45,14 +45,17 @@ export function createViewProjector(): (state: NormalizedState) => HarnessViewMo
   let parents = new Map<string, string | null | undefined>()
 
   return (state) => {
-    const outputChanged = previous?.liveOutput !== state.liveOutput || previous?.historyRevisions !== state.historyRevisions || previous?.actorOutputRevisions !== state.actorOutputRevisions
+    const liveOutputChanged = previous?.liveOutput !== state.liveOutput
+    const historyRevisionsChanged = previous?.historyRevisions !== state.historyRevisions
+    const actorOutputRevisionsChanged = previous?.actorOutputRevisions !== state.actorOutputRevisions
     const actorsChanged = previous?.actors !== state.actors
     const conversationsChanged = previous?.conversations !== state.conversations
     const requestsChanged = previous?.requests !== state.requests
     const jobsChanged = previous?.jobs !== state.jobs
     const inboxChanged = previous?.envelopes !== state.envelopes
     const receiptsChanged = previous?.commandReceipts !== state.commandReceipts
-    if (result && !outputChanged && !actorsChanged && !conversationsChanged && !requestsChanged
+    if (result && !liveOutputChanged && !historyRevisionsChanged && !actorOutputRevisionsChanged
+      && !actorsChanged && !conversationsChanged && !requestsChanged
       && !jobsChanged && !inboxChanged && !receiptsChanged && previous?.hostRun === state.hostRun) {
       previous = state
       return result
@@ -149,9 +152,9 @@ export function createViewProjector(): (state: NormalizedState) => HarnessViewMo
       if (inbox.every((row) => row.ordinal !== undefined)) inbox.sort((a, b) => compareDecimal(a.ordinal!, b.ordinal!))
       inboxCache = next
     }
-    result = { liveOutput: outputChanged ? [...(state.liveOutput?.values() ?? [])] : result?.liveOutput,
-      actorOutputRevisions: outputChanged ? [...(state.actorOutputRevisions?.values() ?? [])] : result?.actorOutputRevisions,
-      historyRevisions: outputChanged ? [...(state.historyRevisions?.values() ?? [])] : result?.historyRevisions,
+    result = { liveOutput: liveOutputChanged ? [...(state.liveOutput?.values() ?? [])] : result?.liveOutput,
+      actorOutputRevisions: actorOutputRevisionsChanged ? [...(state.actorOutputRevisions?.values() ?? [])] : result?.actorOutputRevisions,
+      historyRevisions: historyRevisionsChanged ? [...(state.historyRevisions?.values() ?? [])] : result?.historyRevisions,
       hostRun: state.hostRun, actors, nodes, timeline, inbox,
       commandReceipts: receiptsChanged ? [...state.commandReceipts.values()] : result?.commandReceipts ?? [] }
     previous = state

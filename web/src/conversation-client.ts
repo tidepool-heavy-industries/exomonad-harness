@@ -1,3 +1,4 @@
+import { readBoundedUtf8, readWithDeadline } from './bounded-read'
 import { actorOutputKey, isStoredActorOutput, type ActorOutputOrigin } from './actor-output'
 import { isStoredActorForm } from './form-model'
 import { isChatPage } from './generated/validators.mjs'
@@ -41,15 +42,27 @@ export function decodeUnifiedPage(value: unknown, origin: ActorOutputOrigin, cur
   return value
 }
 
-export async function readUnifiedPage(origin: ActorOutputOrigin, requestId: string | undefined, before: string | undefined, signal: AbortSignal, onAuthExpired?: () => void) {
-  const query = new URLSearchParams({ run: origin.run, actor: String(origin.nativeActor), incarnation: String(origin.incarnation), direction: 'backward', limit: '50' })
-  if (before !== undefined) query.set('before', String(before))
-  if (requestId) query.set('request', requestId)
-  const response = await fetch(`/api/chat?${query}`, { credentials: 'same-origin', cache: 'no-store', signal })
-  if (response.status === 401 || response.status === 403) onAuthExpired?.()
-  if (!response.ok) throw new Error(response.status === 404 ? 'Unified conversation history is unavailable.' : `Conversation history failed (${response.status}).`)
-  const raw = await response.text()
-  if (new TextEncoder().encode(raw).length > 256 * 1024) throw new Error('Unified conversation exceeded the page limit.')
-  return decodeUnifiedPage(JSON.parse(raw) as unknown, origin, { before })
+interface UnifiedPageRead {
+  readonly key: string
+  readonly body: string
+  readonly page: UnifiedPage
 }
 
+export async function readUnifiedPage(origin: ActorOutputOrigin, requestId: string | undefined, before: string | undefined,
+  signal: AbortSignal, onAuthExpired?: () => void, previous?: UnifiedPageRead): Promise<UnifiedPageRead> {
+  return readWithDeadline(signal, () => new Error('Conversation history timed out. Retry this page.'), async readSignal => {
+    const query = new URLSearchParams({ run: origin.run, actor: String(origin.nativeActor), incarnation: String(origin.incarnation), direction: 'backward', limit: '50' })
+    if (before !== undefined) query.set('before', before)
+    if (requestId) query.set('request', requestId)
+    const key = query.toString()
+    const response = await fetch(`/api/chat?${key}`, { credentials: 'same-origin', cache: 'no-store', signal: readSignal })
+    readSignal.throwIfAborted()
+    if (response.status === 401 || response.status === 403) onAuthExpired?.()
+    if (!response.ok) throw new Error(response.status === 404 ? 'Unified conversation history is unavailable.' : `Conversation history failed (${response.status}).`)
+    const body = await readBoundedUtf8(response, readSignal, 256 * 1024, () => new Error('Unified conversation exceeded the page limit.'))
+    // The previous body is bounded and retained only for the exact same read.
+    // All wire fields, including mutable forms and tool associations, must match.
+    if (previous?.key === key && previous.body === body) return previous
+    return { key, body, page: decodeUnifiedPage(JSON.parse(body) as unknown, origin, { before }) }
+  })
+}

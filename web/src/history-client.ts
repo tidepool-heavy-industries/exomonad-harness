@@ -1,8 +1,8 @@
 export const HISTORY_PAGE_SIZE = 50
 export const MAX_HISTORY_BYTES = 256 * 1024
-const READ_TIMEOUT_MS = 10_000
 const ITEM_BUDGET = MAX_HISTORY_BYTES - 16 * 1024
 
+import { readBoundedUtf8, readWithDeadline } from './bounded-read'
 import { isHistoryPage } from './generated/validators.mjs'
 import { unsignedDecimal } from './decimal'
 import type { HistoryPage } from './generated/history'
@@ -53,38 +53,14 @@ export function decodeHistoryPage(value: unknown, requestId: string, offset: str
 }
 
 async function boundedJson(response: Response, signal: AbortSignal): Promise<unknown> {
-  const declaredLength = response.headers.get('content-length')
-  if (declaredLength !== null && Number(declaredLength) > MAX_HISTORY_BYTES) {
-    await response.body?.cancel()
-    throw new HistoryReadError('Request history exceeded the page retrieval limit.', 'invalid')
-  }
-  if (!response.body) invalid()
-  const reader = response.body.getReader()
-  const cancel = () => { void reader.cancel().catch(() => {}) }
-  signal.addEventListener('abort', cancel, { once: true })
-  const decoder = new TextDecoder('utf-8', { fatal: true })
-  let bytes = 0
-  let text = ''
   try {
-    while (true) {
-      signal.throwIfAborted()
-      const part = await reader.read()
-      if (part.done) break
-      bytes += part.value.byteLength
-      if (bytes > MAX_HISTORY_BYTES) {
-        await reader.cancel()
-        throw new HistoryReadError('Request history exceeded the page retrieval limit.', 'invalid')
-      }
-      text += decoder.decode(part.value, { stream: true })
-    }
-    text += decoder.decode()
+    const text = await readBoundedUtf8(response, signal, MAX_HISTORY_BYTES,
+      () => new HistoryReadError('Request history exceeded the page retrieval limit.', 'invalid'))
     return JSON.parse(text) as unknown
   } catch (cause) {
+    signal.throwIfAborted()
     if (cause instanceof HistoryReadError || (cause instanceof Error && cause.name === 'AbortError')) throw cause
     invalid()
-  } finally {
-    signal.removeEventListener('abort', cancel)
-    reader.releaseLock()
   }
 }
 
@@ -108,25 +84,6 @@ async function requestPage(requestId: string, offset: string, signal: AbortSigna
 /** One deadline covers response headers and body; parent cancellation stays silent. */
 export async function readHistoryPage(requestId: string, offset: string, signal: AbortSignal): Promise<HistoryPage> {
   if (!unsignedDecimal(offset)) invalid()
-  signal.throwIfAborted()
-  const controller = new AbortController()
-  let timer: ReturnType<typeof setTimeout> | undefined
-  let cancel = () => {}
-  const deadline = new Promise<never>((_, reject) => {
-    cancel = () => {
-      controller.abort()
-      reject(new DOMException('Request history read was aborted.', 'AbortError'))
-    }
-    signal.addEventListener('abort', cancel, { once: true })
-    timer = setTimeout(() => {
-      controller.abort()
-      reject(new HistoryReadError('Request history timed out. Retry this page.'))
-    }, READ_TIMEOUT_MS)
-  })
-  try {
-    return await Promise.race([requestPage(requestId, offset, controller.signal), deadline])
-  } finally {
-    clearTimeout(timer)
-    signal.removeEventListener('abort', cancel)
-  }
+  return readWithDeadline(signal, () => new HistoryReadError('Request history timed out. Retry this page.'),
+    readSignal => requestPage(requestId, offset, readSignal))
 }
