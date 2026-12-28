@@ -42,8 +42,8 @@ export function visibleJobState(state: string): boolean {
   return ['queued', 'pending', 'running', 'failed', 'cancelled', 'interrupted', 'cancellation_unconfirmed'].includes(state)
 }
 
-export default function ToolActivity({ row, streamingActive, exchange, jobs = noJobs }: {
-  row: Extract<TimelineRow, { kind: 'activity' | 'live' }>; streamingActive: boolean; exchange?: ExchangeObservation; jobs?: readonly ToolJobObservation[]
+export default function ToolActivity({ row, streamingActive, exchange, jobs = noJobs, publications, revealDetails }: {
+  row: Extract<TimelineRow, { kind: 'activity' | 'live' }>; streamingActive: boolean; exchange?: ExchangeObservation; jobs?: readonly ToolJobObservation[]; publications?: ReactNode; revealDetails?: boolean
 }) {
   const notebook = isNotebookActivity(row)
   const entry = row.kind === 'activity' ? row.entry : undefined
@@ -58,8 +58,9 @@ export default function ToolActivity({ row, streamingActive, exchange, jobs = no
   const jobStates = [...new Set(jobs.filter(job => visibleJobState(job.state)).map(job => job.state))]
   const notices = [...jobStates.map(state => `Job ${state.replaceAll('_', ' ')}`), ...(status ? [status] : [])]
   const issue = interrupted || jobStates.some(state => state === 'failed' || state === 'interrupted' || state === 'cancellation_unconfirmed')
-  const details = <PresentationDetails memoryKey="execution" className="execution-log" summary={notebook ? 'Cell details' : 'Tool evidence'} lazy>
+  const details = <PresentationDetails memoryKey="execution" className="execution-log" summary={notebook ? 'Cell details' : 'Tool evidence'} reveal={revealDetails} lazy>
     <ToolExecutionEvidence entry={entry} results={results} jobs={jobs} exchange={exchange} />
+    {publications}
   </PresentationDetails>
   const title = <header className="tool-heading">
     <h3>{notebook ? 'Haskell' : name}</h3>

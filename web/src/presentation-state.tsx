@@ -15,11 +15,11 @@ export function usePresentationChoice(key: string, initial = false) {
   const [value, setValue] = useState(() => memory?.values.get(scopedKey) ?? initial)
   return [value, (next: boolean) => { memory?.values.set(scopedKey, next); setValue(next) }] as const
 }
-export function PresentationDetails({ memoryKey, summary, children, className, lazy = false }: {
-  memoryKey: string; summary: ReactNode; children: ReactNode; className?: string; lazy?: boolean
+export function PresentationDetails({ memoryKey, summary, children, className, lazy = false, reveal = false }: {
+  memoryKey: string; summary: ReactNode; children: ReactNode; className?: string; lazy?: boolean; reveal?: boolean
 }) {
   const [open, setOpen] = usePresentationChoice(memoryKey)
-  return <details className={className} open={open} onToggle={event => setOpen(event.currentTarget.open)}>
-    <summary>{summary}</summary>{(!lazy || open) && children}
+  return <details className={className} open={open || reveal} onToggle={event => setOpen(event.currentTarget.open)}>
+    <summary>{summary}</summary>{(!lazy || open || reveal) && children}
   </details>
 }
