@@ -8,7 +8,8 @@
 .tool-result-marker { display: flex; flex-wrap: wrap; gap: .7rem; align-items: center; padding: .4rem .8rem; font-size: var(--diagnostic-size); color: var(--muted); }
 .tool-result-marker button { font-size: inherit; }
 .load-older { display: block; margin: .8rem auto; }
-.new-activity { position: sticky; top: calc(var(--chat-attention-height, 0px) + .5rem); display: block; margin: .5rem auto; z-index: 2; background: var(--panel); border-color: var(--accent); }
+.chat-follow-controls { position: sticky; top: calc(var(--chat-attention-height, 0px) + .5rem); display: flex; justify-content: center; block-size: 0; pointer-events: none; z-index: 2; }
+.new-activity { align-self: flex-start; pointer-events: auto; background: var(--panel); border-color: var(--accent); }
 
 .chat-attention { position: sticky; top: 0; z-index: 3; display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px 12px; padding: 8px 10px; background: var(--panel); border: 1px solid var(--pending); margin-bottom: 16px; }
 .chat-attention small { display: block; font-size: var(--diagnostic-size); color: var(--muted); }

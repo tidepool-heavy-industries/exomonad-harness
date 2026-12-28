@@ -47,6 +47,7 @@ export function useConversationViewport(key: string, viewportRef?: RefObject<HTM
   const [positionUnavailable, setPositionUnavailable] = useState(false)
   const hasLoaded = useRef(false)
   const expectedScroll = useRef<number>()
+  const explicitJump = useRef(false)
   const outgoing = useRef<{ tail: string | undefined }>()
   const schedule = useRef<() => void>()
 
@@ -88,6 +89,7 @@ export function useConversationViewport(key: string, viewportRef?: RefObject<HTM
     return true
   }
   function jumpToLatest() {
+    explicitJump.current = true
     pinned.current = true
     initial.current = undefined
     retain(undefined)
@@ -125,7 +127,7 @@ export function useConversationViewport(key: string, viewportRef?: RefObject<HTM
       const selected = hasChatSelection(transcript!)
       if (tail && outgoing.current && outgoing.current.tail !== tail && (!pinned.current || selected)) setNewActivity(true)
       outgoing.current = { tail }
-      if (selected) return
+      if (selected && !explicitJump.current) return
 
       const position = readingPosition.current
       if (!pinned.current && position) {
@@ -143,6 +145,7 @@ export function useConversationViewport(key: string, viewportRef?: RefObject<HTM
         setPositionUnavailable(false)
       } else if (pinned.current) {
         write(element, latestScrollTop(element, transcript!))
+        explicitJump.current = false
         setNewActivity(false)
       }
     }
@@ -153,8 +156,9 @@ export function useConversationViewport(key: string, viewportRef?: RefObject<HTM
       const element = surface()
       if (!element || (isPage(element) ? event.currentTarget !== window : event.currentTarget !== element)) return
       if (expectedScroll.current === element.scrollTop) { expectedScroll.current = undefined; return }
-      // Switching workers can clamp the shared scrollport before history loads.
-      if (initial.current) return
+      // The browser can scroll while focusing the jump action or switching
+      // workers. Let the caller's explicit target settle first.
+      if (explicitJump.current || initial.current) return
       const distance = latestScrollTop(element, transcript) - element.scrollTop
         - (isPage(element) ? 0 : element.clientHeight)
       pinned.current = distance <= LATEST_THRESHOLD
