@@ -38,9 +38,9 @@ export default function App({ sessionBar, data, onHostCommand, onDemoCommand, on
   const embedded = data.hostRun !== undefined;
   const embeddedRoot = useMemo(() => {
     if (!data.hostRun) return;
-    const roots = data.actors?.filter(actor => actor.run === data.hostRun && actor.parentIdentity === null
+    const roots = data.actors?.filter(actor => actor.run === data.hostRun && actor.kind === 'model' && actor.parentIdentity === null
       && (actor.lifecycle === 'waiting' || actor.lifecycle === 'running'));
-    if (roots?.length === 1 && roots[0]?.kind === 'model') return identityOf(roots[0]);
+    if (roots?.length === 1 && roots[0]) return identityOf(roots[0]);
   }, [data.hostRun, data.actors]);
   const { route, issue, navigate } = useRoute(embeddedRoot);
   const resolved = useMemo(() => resolveSelection(data, route.selection), [data.actors, data.nodes, route.selection]);

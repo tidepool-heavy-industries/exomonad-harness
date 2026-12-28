@@ -29,23 +29,38 @@ function choose(name = '/worker') {
 beforeEach(() => { route(); sessionStorage.clear(); clearDrafts(); });
 afterEach(() => { vi.restoreAllMocks(); vi.useRealTimers(); clearDrafts(); });
 describe('linked operator views', () => {
-  it('opens an unambiguous embedded root on a bare landing and pins its issued identity', () => {
+  it('opens the live model root alongside parentless workflows and pins its issued identity', () => {
     const root = { ...actor, id: JSON.stringify(['run', '/root', 'first']), name: '/root', incarnation: 'first',
       parentIdentity: null, modelConversation: undefined };
-    const current = { ...data, actors: [actor, root] };
+    const workflows = ['/coordination', '/delivery'].map(name => ({ ...root,
+      id: JSON.stringify(['run', name, 'workflow']), name, incarnation: 'workflow', kind: 'workflow' as const, lifecycle: 'waiting' }));
+    const previousRun = { ...root, id: JSON.stringify(['previous', '/root', 'first']), run: 'previous' };
+    const retired = { ...root, id: JSON.stringify(['run', '/root', 'retired']), incarnation: 'retired', lifecycle: 'retired' };
+    const current = { ...data, actors: [previousRun, ...workflows, retired, root] };
     window.history.replaceState(null, '', '/?theme=keep');
     const mounted = render(<App data={current} />);
     expect(window.location.pathname).toBe('/chat/root');
     expect(new URL(window.location.href).searchParams.get('theme')).toBe('keep');
     expect(new URL(window.location.href).searchParams.get('incarnation')).toBe('first');
-    expect(screen.getByRole('button', { name: 'Worker: Main chat · /root' })).toHaveAttribute('aria-expanded', 'false');
+    const switcher = screen.getByRole('button', { name: 'Worker: Main chat · /root · first' });
+    expect(switcher).toHaveAttribute('aria-expanded', 'false');
     expect(screen.queryByRole('complementary', { name: 'Workers' })).toBeNull();
+    fireEvent.click(switcher);
+    expect(screen.getByRole('link', { name: 'Main chat · /root · run run · incarnation first' })).toHaveAttribute('aria-current', 'page');
+    fireEvent.click(switcher);
 
     const replacement = { ...root, id: JSON.stringify(['run', '/root', 'second']), incarnation: 'second' };
-    mounted.rerender(<App data={{ ...current, actors: [actor, replacement] }} />);
+    mounted.rerender(<App data={{ ...current, actors: [...workflows, replacement] }} />);
     expect(new URL(window.location.href).searchParams.get('incarnation')).toBe('first');
     expect(screen.getByText(/This exact actor is unavailable/)).toBeVisible();
     expect(screen.getByRole('button', { name: 'Send input' })).toBeDisabled();
+  });
+  it('does not promote a model child whose parent is absent from the snapshot', () => {
+    const child = { ...actor, parentIdentity: { run: 'run', actor: '/root', incarnation: 'missing' } };
+    window.history.replaceState(null, '', '/');
+    render(<App data={{ ...data, actors: [child] }} />);
+    expect(screen.getByRole('heading', { name: 'Tree', level: 1 })).toBeVisible();
+    expect(window.location.pathname).toBe('/');
   });
   it('leaves ambiguous roots and explicit unselected Chat routes alone', () => {
     const first = { ...actor, parentIdentity: null };
