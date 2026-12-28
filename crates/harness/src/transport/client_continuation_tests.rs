@@ -2,19 +2,21 @@
 use super::*;
 use crate::{
     embedding::{
-        ClientOperationId, HostIdentity, HostInferenceState, InferenceBlockReason,
-        InputContinuation,
+        AdmissionGuard, BoundProvider, ClientOperationId, Conversation, EmbeddedError,
+        EmbeddedToolManifest, HostActor, HostControl, HostControlError, HostIdentity,
+        HostInferenceState, InferenceBlockReason, InputContinuation, ToolSurface,
     },
     engine::{Engine, EngineConfig, ResponsesTransport},
     item::Item,
     model::{AgentPath, ConversationIdentity, Effort, RequestId},
-    provider::{Provider, ProviderError},
+    provider::{CallContext, Provider, ProviderError},
     server::{CommandReceiptOutcome, HostCommand},
     store::{PreparedProviderRequest, Store},
     turn::JobScheduler,
 };
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
+    num::NonZeroU64,
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -54,6 +56,16 @@ impl Provider for Effects {
         vec![
             json!({"type":"function","name":"effect","strict":true,"parameters":{"type":"object","properties":{},"required":[],"additionalProperties":false}}),
         ]
+    }
+    async fn call_custom_with_context(
+        &self,
+        name: &str,
+        input: String,
+        _: CallContext,
+    ) -> Result<Value, ProviderError> {
+        assert_eq!(name, "haskell");
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Ok(json!({"source":input}))
     }
 }
 struct Reply {
@@ -161,6 +173,103 @@ impl ResponsesTransport for HttpScript {
     }
 }
 type Runner = Engine<NoAuth, Effects, HttpScript>;
+
+struct FunctionResultsHost {
+    identity: HostIdentity,
+    surface: Arc<ToolSurface>,
+}
+struct Admission;
+impl AdmissionGuard for Admission {}
+
+#[async_trait::async_trait]
+impl HostActor for FunctionResultsHost {
+    fn identity(&self) -> &HostIdentity {
+        &self.identity
+    }
+    fn tool_encoding_profile(&self) -> Option<crate::transport::ToolEncodingProfile> {
+        Some(crate::transport::ToolEncodingProfile::FunctionResults)
+    }
+    async fn admit(&self) -> Result<Box<dyn AdmissionGuard>, EmbeddedError> {
+        Ok(Box::new(Admission))
+    }
+    async fn tool_surface(&self) -> Result<Arc<ToolSurface>, EmbeddedError> {
+        Ok(self.surface.clone())
+    }
+    async fn wake(&self, _: i64) -> Result<(), String> {
+        Ok(())
+    }
+    async fn control(&self, _: HostControl) -> Result<Value, HostControlError> {
+        unreachable!()
+    }
+}
+
+async fn setup_astra(
+    store: Arc<Store>,
+    replies: Vec<Reply>,
+    native_text: bool,
+) -> (
+    Engine<NoAuth, BoundProvider, HttpScript>,
+    HttpScript,
+    Arc<Effects>,
+) {
+    let effects = Arc::new(Effects::default());
+    let mut declarations = effects.tools();
+    declarations.push(
+        json!({"type":"function", "name":"haskell", "description":"Run a cell",
+        "strict":true, "parameters":{"type":"object", "properties":{"source":{"type":"string"}},
+            "required":["source"], "additionalProperties":false}}),
+    );
+    let mut manifest = EmbeddedToolManifest::new(declarations).unwrap();
+    if native_text {
+        manifest = manifest
+            .with_native_text_fields(HashMap::from([("haskell".into(), "source".into())]))
+            .unwrap();
+    }
+    let identity = HostIdentity {
+        run: "astra-http".into(),
+        actor: AgentPath("/root".into()),
+        incarnation: "owner".into(),
+    };
+    let host = Arc::new(FunctionResultsHost {
+        identity: identity.clone(),
+        surface: Arc::new(
+            ToolSurface::from_manifest(
+                if native_text {
+                    "native-text"
+                } else {
+                    "function"
+                }
+                .into(),
+                Arc::new(manifest),
+                effects.clone(),
+            )
+            .unwrap(),
+        ),
+    });
+    let conversation = Conversation::attach(store, host, None).await.unwrap();
+    let script = HttpScript {
+        replies: Arc::new(Mutex::new(replies.into())),
+        requests: Arc::new(Mutex::new(vec![])),
+        started: Arc::new(Notify::new()),
+    };
+    let runner = conversation
+        .engine(
+            script.clone(),
+            Arc::new(JobScheduler::new(2).unwrap()),
+            EngineConfig {
+                instructions: "native text tests".into(),
+                tools: vec![],
+                model: "gpt-6.3-astra".into(),
+                effort: Effort::Low,
+                session_id: "astra-http".into(),
+                agent: identity.actor,
+            },
+            NonZeroU64::new(100_000).unwrap(),
+        )
+        .unwrap();
+    (runner, script, effects)
+}
+
 fn setup(
     store: Arc<Store>,
     replies: Vec<Reply>,
@@ -237,6 +346,207 @@ fn block(store: &Store, identity: &HostIdentity) -> crate::embedding::InferenceB
         panic!("expected blocked")
     };
     block
+}
+
+fn astra_done(item: &Value, index: usize) -> String {
+    event(json!({"type":"response.output_item.done", "output_index":index, "item":item}))
+}
+
+#[tokio::test]
+async fn http_astra_native_text_replays_legacy_function_history_and_preserves_mixed_results() {
+    let path = std::env::temp_dir().join(format!("astra-text-{}.sqlite", uuid::Uuid::new_v4()));
+    let (_cancel, cancellation) = watch::channel(false);
+    let legacy = json!({"type":"function_call", "id":"legacy-item", "namespace":"functions",
+        "call_id":"legacy-cell", "name":"haskell", "arguments":"{\"source\":\"1\"}"});
+    let legacy_head = {
+        let store = Arc::new(Store::open(&path).unwrap());
+        let first = Reply::eof(
+            astra_done(&legacy, 0)
+                + &event(
+                    json!({"type":"response.completed", "response":{"id":"legacy", "output":[]}}),
+                ),
+        );
+        let (runner, script, effects) =
+            setup_astra(store, vec![first, Reply::complete()], false).await;
+        let completed = runner
+            .run_embedded(None, vec![], cancellation.clone(), mailbox())
+            .await
+            .unwrap();
+        assert_eq!(effects.0.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            script.requests.lock().unwrap()[0].1["tools"][0]["tools"][1]["type"],
+            "function"
+        );
+        completed.head_request
+    };
+
+    let source = "  pure \"雪⚡\"\n-- λ \\\"quoted\\\"\n";
+    let custom = json!({"type":"custom_tool_call", "id":"cell-item", "namespace":"functions",
+        "call_id":"raw-cell", "name":"haskell", "input":source, "status":"completed"});
+    let function = json!({"type":"function_call", "id":"effect-item", "namespace":"functions",
+        "call_id":"structured", "name":"effect", "arguments":"{}"});
+    let mut body = event(
+        json!({"type":"response.output_item.added", "output_index":0,
+        "item":{"type":"custom_tool_call", "id":"cell-item", "call_id":"raw-cell",
+            "name":"haskell", "input":"", "status":"in_progress"}}),
+    );
+    for delta in ["  pure \"雪", "⚡\"\n-- λ \\\"quoted\\\"\n"] {
+        body += &event(
+            json!({"type":"response.custom_tool_call_input.delta", "item_id":"cell-item", "delta":delta}),
+        );
+    }
+    body += &astra_done(&custom, 0);
+    body += &astra_done(&function, 1);
+    body += &event(
+        json!({"type":"response.completed", "response":{"id":"mixed", "output":[custom, function]}}),
+    );
+    let issued = {
+        let store = Arc::new(Store::open(&path).unwrap());
+        let (runner, script, effects) =
+            setup_astra(store, vec![Reply::eof(body), Reply::complete()], true).await;
+        runner
+            .run_embedded(
+                Some(legacy_head),
+                vec![Item::user_text("run another cell")],
+                cancellation,
+                mailbox(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(effects.0.load(Ordering::SeqCst), 2);
+        let requests = script.requests.lock().unwrap();
+        let (issued, first) = &requests[0];
+        let tools = first["tools"][0]["tools"].as_array().unwrap();
+        assert_eq!(tools[0]["type"], "function");
+        assert_eq!(
+            tools[1],
+            json!({"type":"custom", "name":"haskell", "description":"Run a cell", "format":{"type":"text"}})
+        );
+        assert!(first["input"].as_array().unwrap().contains(&legacy));
+        let next = requests[1].1["input"].as_array().unwrap();
+        assert!(next.contains(&custom));
+        assert!(next.contains(&function));
+        for (id, kind, output) in [
+            (
+                "raw-cell",
+                "custom_tool_call_output",
+                json!({"source":source}),
+            ),
+            ("structured", "function_call_output", json!({"ok":true})),
+            ("legacy-cell", "function_call_output", json!({"ok":true})),
+        ] {
+            let results: Vec<_> = next
+                .iter()
+                .filter(|item| item["type"] == kind && item["call_id"] == id)
+                .collect();
+            assert_eq!(results.len(), 1, "one correlated result for {id}");
+            assert_eq!(
+                serde_json::from_str::<Value>(results[0]["output"].as_str().unwrap()).unwrap(),
+                output
+            );
+        }
+        issued.clone()
+    };
+    let reopened = Store::open(&path).unwrap();
+    let call_id = crate::model::CallId("raw-cell".into());
+    let operation = reopened
+        .recorded_operation_for_request(&issued, &call_id)
+        .unwrap()
+        .unwrap();
+    let call = reopened
+        .invocation_item(&issued, &call_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(call.input, crate::item::ToolInput::Custom(source.into()));
+    assert_eq!(
+        crate::embedding::tool_encoding::recorded_execution(
+            &reopened,
+            &operation,
+            &call,
+            crate::transport::ToolEncodingProfile::FunctionResults,
+        )
+        .unwrap(),
+        crate::item::ToolExecution::Synchronous
+    );
+    drop(reopened);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[tokio::test]
+async fn http_astra_native_text_preview_and_unframed_call_are_discarded_on_eof() {
+    let mut body = event(
+        json!({"type":"response.output_item.added", "output_index":0,
+        "item":{"type":"custom_tool_call", "id":"preview-item", "call_id":"preview-call",
+            "name":"haskell", "input":"", "status":"in_progress"}}),
+    );
+    body += &event(
+        json!({"type":"response.custom_tool_call_input.delta", "item_id":"preview-item", "delta":"雪\n"}),
+    );
+    body += &event(
+        json!({"type":"response.custom_tool_call_input.done", "item_id":"preview-item", "input":"雪\n"}),
+    );
+    let unframed = json!({"type":"response.output_item.done", "output_index":0,
+        "item":{"type":"custom_tool_call", "id":"preview-item", "call_id":"preview-call",
+            "name":"haskell", "input":"雪\n", "status":"completed"}});
+    body += &format!("data: {unframed}");
+    let store = Arc::new(Store::memory().unwrap());
+    let (runner, script, effects) = setup_astra(
+        store.clone(),
+        vec![Reply::eof(body), Reply::complete()],
+        true,
+    )
+    .await;
+    let (_cancel, cancellation) = watch::channel(false);
+    runner
+        .run_embedded(None, vec![], cancellation, mailbox())
+        .await
+        .unwrap();
+    assert_eq!(effects.0.load(Ordering::SeqCst), 0);
+    let requests = script.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(!requests[1].1["input"].to_string().contains("preview-call"));
+    assert!(
+        store
+            .items(&requests[0].0)
+            .unwrap()
+            .iter()
+            .all(|item| { item.0["call_id"] != "preview-call" })
+    );
+}
+
+#[tokio::test]
+async fn http_astra_native_text_refuses_explicit_unfinished_final_calls_before_admission() {
+    for status in ["in_progress", "incomplete"] {
+        let item = json!({"type":"custom_tool_call", "id":"unfinished-item", "call_id":"unfinished-call",
+            "name":"haskell", "input":"valid prefix", "status":status});
+        let mut body = String::new();
+        if status == "in_progress" {
+            body += &astra_done(&item, 0);
+        }
+        body += &event(
+            json!({"type":"response.completed", "response":{"id":"unfinished", "output":[item]}}),
+        );
+        let store = Arc::new(Store::memory().unwrap());
+        let (runner, script, effects) =
+            setup_astra(store.clone(), vec![Reply::eof(body)], true).await;
+        let (_cancel, cancellation) = watch::channel(false);
+        runner
+            .run_embedded(None, vec![], cancellation, mailbox())
+            .await
+            .unwrap_err();
+        assert_eq!(effects.0.load(Ordering::SeqCst), 0);
+        let requests = script.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(
+            store
+                .recorded_operation_for_request(
+                    &requests[0].0,
+                    &crate::model::CallId("unfinished-call".into()),
+                )
+                .unwrap()
+                .is_none()
+        );
+    }
 }
 
 #[tokio::test]
