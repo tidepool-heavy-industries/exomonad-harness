@@ -46,6 +46,10 @@ describe('linked operator views', () => {
     render(<App data={data} />);
     expect(screen.getByRole('region', { name: 'Request history' })).toBeVisible();
     tab(source);
+    if (source === 'Inbox') {
+      const message = screen.getByText('selected message').closest('li')!;
+      fireEvent.click(within(message).getByText('Related contexts', { selector: 'summary' }));
+    }
     fireEvent.click(screen.getByRole('link', { name: source === 'Tree' ? 'Open chat with /worker, running' : 'Select actor /worker · run run · incarnation old' }));
     expect(screen.getByRole('heading', { name: 'Chat', level: 1 })).toBeVisible();
     expect(screen.queryByRole('region', { name: 'Request history' })).toBeNull();
@@ -313,7 +317,8 @@ describe('linked operator views', () => {
   it('bounds large conversation/activity lists and exposes paging/search', () => {
     const large = { ...data, hostRun: undefined, nodes: Array.from({ length: 205 }, (_, i) => ({ id: `c${i}`, name: `Conversation ${i}`, state: 'active' })), timeline: Array.from({ length: 105 }, (_, i) => ({ id: `r${i}`, nodeId: 'c0', label: `Request ${i}`, kind: 'request' as const, state: 'completed' })) };
     render(<App data={large} />);
-    expect(within(screen.getByRole('table', { name: 'Conversation tree' })).getAllByRole('row')).toHaveLength(100);
+    const table = screen.getByRole('table', { name: 'Conversation tree' });
+    expect(within(table).getAllByRole('row').filter(row => within(row).queryAllByRole('cell').length > 0)).toHaveLength(100);
     fireEvent.change(screen.getByLabelText('Search'), { target: { value: 'Conversation 204' } });
     expect(screen.getByRole('link', { name: 'Conversation 204' })).toBeVisible();
     tab('Timeline');

@@ -6,29 +6,39 @@ import { defaultRoute, handleNavigationClick, parseRoute, routeUrl, useRoute } f
 describe('native route codec', () => {
   it('leaves modified clicks, explicit targets, downloads and handled clicks to the anchor', () => {
     const navigate = vi.fn();
+    const prevented = vi.fn();
     const mount = (extra: { target?: string; download?: string; handled?: boolean } = {}) => {
       const { handled, ...attributes } = extra;
       return createElement('a', {
-        role: 'link', ...attributes,
+        href: '#destination', ...attributes,
         onClick(event: MouseEvent<HTMLAnchorElement>) {
           if (handled) event.preventDefault();
           handleNavigationClick(event, navigate);
+          prevented(event.defaultPrevented);
+          // Observe the handler before preventing the DOM emulator's navigation.
+          event.preventDefault();
         },
       }, 'Destination');
     };
     const { rerender } = render(mount());
     const link = screen.getByRole('link', { name: 'Destination' });
-    for (const options of [{ metaKey: true }, { ctrlKey: true }, { shiftKey: true }, { altKey: true }, { button: 1 }])
-      expect(fireEvent.click(link, options)).toBe(true);
+    for (const options of [{ metaKey: true }, { ctrlKey: true }, { shiftKey: true }, { altKey: true }, { button: 1 }]) {
+      fireEvent.click(link, options);
+      expect(prevented).toHaveBeenLastCalledWith(false);
+    }
     rerender(mount({ target: '_blank' }));
-    expect(fireEvent.click(link)).toBe(true);
+    fireEvent.click(link);
+    expect(prevented).toHaveBeenLastCalledWith(false);
     rerender(mount({ download: '' }));
-    expect(fireEvent.click(link)).toBe(true);
+    fireEvent.click(link);
+    expect(prevented).toHaveBeenLastCalledWith(false);
     rerender(mount({ handled: true }));
-    expect(fireEvent.click(link)).toBe(false);
+    fireEvent.click(link);
+    expect(prevented).toHaveBeenLastCalledWith(true);
     expect(navigate).not.toHaveBeenCalled();
     rerender(mount());
-    expect(fireEvent.click(link)).toBe(false);
+    fireEvent.click(link);
+    expect(prevented).toHaveBeenLastCalledWith(true);
     expect(navigate).toHaveBeenCalledOnce();
   });
 

@@ -1,7 +1,8 @@
-import { useMemo, useState, type MouseEvent } from 'react'
-import { routeUrl } from './navigation'
+import { useId, useMemo, useState } from 'react'
+import { handleNavigationClick, routeUrl } from './navigation'
 import type { RouteState } from './client-contract'
-import { layoutActiveWorkers } from './active-worker-tree'
+import { buildActiveWorkerTree, identityOfWorker, type WorkerTreeNode } from './active-worker-tree'
+import { actorIdentityKey } from './protocol'
 import type { HarnessViewModel } from './view-model'
 import './ActiveWorkerTree.css'
 
@@ -11,64 +12,86 @@ export interface ActiveWorkerTreeProps {
   readonly navigate: (route: RouteState) => void
 }
 
-function followLink(event: MouseEvent<HTMLAnchorElement>, route: RouteState, navigate: (route: RouteState) => void) {
-  if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return
-  event.preventDefault()
-  navigate(route)
+const lineageNotes = {
+  orphan: 'Parent unavailable in this run',
+  cycle: 'Parent links form a cycle',
+  truncated: 'Parent omitted by the tree limit',
+}
+
+function WorkerBranch({ node, level, route, navigate }: {
+  node: WorkerTreeNode
+  level: number
+  route: RouteState
+  navigate: ActiveWorkerTreeProps['navigate']
+}) {
+  const [expanded, setExpanded] = useState(true)
+  const childrenId = useId()
+  const { actor, children } = node
+  const identity = identityOfWorker(actor)
+  const isCurrent = route.selection.kind === 'actor' && actorIdentityKey(route.selection.identity) === node.key
+  const destination: RouteState = { ...route, screen: 'chat', requestId: undefined, selection: { kind: 'actor', identity } }
+  const label = actor.kind === 'model' ? `Open chat with ${actor.name}` : `Open actor page for workflow actor ${actor.name}`
+  const disambiguation = node.sharesName ? `, incarnation ${actor.incarnation}` : ''
+
+  return <li className={node.context ? 'worker-tree-item is-context' : 'worker-tree-item'}>
+    <div className="worker-tree-row">
+      <a href={routeUrl(destination, new URL(window.location.href)).href}
+        aria-current={isCurrent || undefined}
+        aria-label={`${label}, ${actor.lifecycle}${disambiguation}`}
+        onClick={event => handleNavigationClick(event, () => navigate(destination))}>
+        <strong>{actor.name}</strong>
+        <span className="worker-tree-meta">
+          {actor.kind === 'workflow' && 'Workflow · '}{actor.lifecycle}
+          {node.context && ' · ancestor'}
+          {node.sharesName && ` · incarnation ${actor.incarnation}`}
+        </span>
+        {node.lineage && <span className="worker-tree-meta">{lineageNotes[node.lineage]}</span>}
+      </a>
+      {children.length > 0 && <button type="button" className="worker-tree-toggle"
+        aria-label={`${expanded ? 'Collapse' : 'Expand'} children of ${actor.name}${disambiguation}`}
+        aria-expanded={expanded} aria-controls={childrenId}
+        onClick={() => setExpanded(value => !value)}>
+        <span aria-hidden="true">{expanded ? '▾' : '▸'}</span>
+      </button>}
+    </div>
+    <details className="worker-tree-identity">
+      <summary>Identity</summary>
+      <dl>
+        <dt>Incarnation</dt><dd>{actor.incarnation}</dd>
+        {actor.parentIdentity && <>
+          <dt>Parent</dt><dd>{actor.parentIdentity.actor} · incarnation {actor.parentIdentity.incarnation}</dd>
+        </>}
+      </dl>
+    </details>
+    {children.length > 0 && <ul id={childrenId} role="list" hidden={!expanded}
+      className={level < 4 ? 'worker-tree-list worker-tree-indent' : 'worker-tree-list'}>
+      {children.map(child => <WorkerBranch key={child.key} node={child} level={level + 1} route={route} navigate={navigate} />)}
+    </ul>}
+  </li>
 }
 
 export default function ActiveWorkerTree({ data, route, navigate }: ActiveWorkerTreeProps) {
   const [includeHistory, setIncludeHistory] = useState(false)
-  const layout = useMemo(() => layoutActiveWorkers(data.actors, data.hostRun, includeHistory), [data.actors, data.hostRun, includeHistory])
-  const urlFor = (destination: RouteState) => {
-    const url = routeUrl(destination, new URL(window.location.href))
-    return url.pathname + url.search
-  }
+  const tree = useMemo(
+    () => buildActiveWorkerTree(data.actors, data.hostRun, includeHistory),
+    [data.actors, data.hostRun, includeHistory],
+  )
 
-  return <section className="active-worker-tree" aria-labelledby="active-worker-tree-title">
+  return <section className="active-worker-tree" aria-label="Worker hierarchy">
     <div className="active-worker-tree-heading">
       <div>
-        <h2 id="active-worker-tree-title">Active workers</h2>
-        <p className="hint">Parent links use exact actor identities from run {data.hostRun ?? 'unavailable'}.</p>
+        <h2>Workers</h2>
+        {data.hostRun && <p className="hint">Run {data.hostRun}</p>}
       </div>
       <label className="worker-history-toggle">
         <input type="checkbox" checked={includeHistory} onChange={event => setIncludeHistory(event.currentTarget.checked)} />
         Include retired and lost workers
       </label>
     </div>
-    {!data.hostRun && <p className="empty" role="status">The host run is unavailable, so no actor hierarchy can be shown.</p>}
-    {data.hostRun && !layout.nodes.length && <p className="empty" role="status">No workers are available for this run.</p>}
-    {layout.omitted > 0 && <p className="hint" role="status">Showing {layout.nodes.length} workers; {layout.omitted} more are omitted to keep the tree responsive.</p>}
-    {layout.nodes.length > 0 && <div className="worker-tree-scroll" role="region" aria-label="Worker hierarchy" tabIndex={0}>
-      <div className="worker-tree-canvas" style={{ width: layout.width, height: layout.height }}>
-        <svg className="worker-tree-edges" width={layout.width} height={layout.height} aria-hidden="true">
-          {layout.edges.map(({ from, to }) => {
-            const startX = from.x + 256
-            const startY = from.y + 40
-            const endX = to.x
-            const endY = to.y + 40
-            const middleX = Math.round((startX + endX) / 2)
-            return <path key={`${from.key}->${to.key}`} d={`M ${startX} ${startY} C ${middleX} ${startY}, ${middleX} ${endY}, ${endX} ${endY}`} />
-          })}
-        </svg>
-        {layout.nodes.map(node => {
-          const actor = node.actor
-          const destination: RouteState = { ...route, screen: 'chat', requestId: undefined, selection: { kind: 'actor', identity: { run: actor.run, actor: actor.name, incarnation: actor.incarnation } } }
-          const href = urlFor(destination)
-          const content = <>
-            <strong className="worker-tree-name">{actor.name}</strong>
-            <span className="worker-tree-meta">{actor.kind} · {actor.lifecycle}{node.context ? ' · unavailable ancestor' : ''}</span>
-            <span className="worker-tree-meta">run {actor.run} · incarnation {actor.incarnation}</span>
-            {node.lineage && <span className="worker-tree-lineage">{node.lineage === 'orphan' ? 'Parent actor is not available in this run' : node.lineage === 'cycle' ? 'Cycle in exact parent references' : 'Parent omitted by tree size limit'}</span>}
-            {actor.kind === 'workflow' && <span className="worker-tree-lineage">Workflow actors do not have model chat.</span>}
-          </>
-          return <article className={`worker-tree-node${node.context ? ' is-context' : ''}${actor.kind === 'workflow' ? ' is-workflow' : ''}`} key={node.key} style={{ left: node.x, top: node.y }}>
-            <a href={href} aria-label={actor.kind === 'model' ? `Open chat with ${actor.name}, ${actor.lifecycle}` : `Open actor page for workflow actor ${actor.name}, ${actor.lifecycle}`} onClick={event => followLink(event, destination, navigate)}>
-              {content}
-            </a>
-          </article>
-        })}
-      </div>
-    </div>}
+    {tree.count === 0 && <p className="empty" role="status">{data.hostRun ? 'No workers are available for this run.' : 'The host run is unavailable.'}</p>}
+    {tree.omitted > 0 && <p className="hint" role="status">Showing {tree.count} workers. {tree.omitted} more are outside the tree limit.</p>}
+    {tree.count > 0 && <ul role="list" className="worker-tree-list">
+      {tree.roots.map(node => <WorkerBranch key={node.key} node={node} level={0} route={route} navigate={navigate} />)}
+    </ul>}
   </section>
 }

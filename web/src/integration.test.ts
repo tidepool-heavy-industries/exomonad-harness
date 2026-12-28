@@ -6,6 +6,13 @@ import { createViewProjector, toViewModel } from './integration'
 import { customJobJourney, customSuccessJourney } from './tests/fixture'
 import App from './App'
 
+function timelineJob(table: HTMLElement, toolName: string) {
+  const row = within(table).getByText(toolName, { exact: true }).closest('tr')!
+  const disclosure = within(row).getByText('Details', { selector: 'summary' })
+  if (!disclosure.closest('details')!.open) fireEvent.click(disclosure)
+  return within(row)
+}
+
 describe('web outcome integration', () => {
   it('carries the original terminal summary into the worker presentation', () => {
     const terminal = { kind: 'failed' as const, summary: 'original host failure: native group unavailable' }
@@ -46,8 +53,11 @@ describe('web outcome integration', () => {
     const actorTable = screen.getByRole('table', { name: 'Host actor lifecycles' });
     const reviewerRow = within(actorTable).getByRole('row', { name: /reviewer/ });
     expect(within(reviewerRow).getByRole('link', { name: 'reviewer' })).toBeInTheDocument();
-    expect(within(reviewerRow).getByRole('cell', { name: 'reviewer · workflow' })).toBeInTheDocument();
-    expect(within(reviewerRow).getByRole('cell', { name: /incarnation second/ })).toBeInTheDocument();
+    expect(within(reviewerRow).getByText('workflow', { exact: true })).toBeVisible();
+    const incarnation = within(reviewerRow).getByText('second', { exact: true });
+    expect(incarnation).not.toBeVisible();
+    fireEvent.click(within(reviewerRow).getByText('Identity', { selector: 'summary' }));
+    expect(incarnation).toBeVisible();
     expect(within(reviewerRow).getByRole('cell', { name: 'waiting' })).toBeInTheDocument();
     expect(screen.getByRole('table', { name: 'Conversation tree' }).textContent).not.toContain('reviewer');
   });
@@ -79,28 +89,31 @@ describe('web outcome integration', () => {
     const app = render(createElement(App, { data: runningView }))
     fireEvent.click(screen.getByRole('link', { name: /timeline/i }))
     let timeline = screen.getByRole('table', { name: 'Conversation activity timeline' })
-    expect(timeline.textContent).toContain('call call-success-1')
-    expect(timeline.textContent).toContain('tool kind custom')
-    expect(timeline.textContent).toContain('delivered false')
+    let job = timelineJob(timeline, 'run')
+    expect(job.getByText('call-success-1')).toBeVisible()
+    expect(job.getByText('custom', { exact: true })).toBeVisible()
+    expect(job.getByText('Undelivered')).toBeVisible()
     fireEvent.click(screen.getByRole('link', { name: /inbox/i }))
     expect(screen.getByRole('list', { name: 'Inbox messages' }).textContent).toContain('custom run evaluating')
 
     app.rerender(createElement(App, { data: settledView }))
     fireEvent.click(screen.getByRole('link', { name: /timeline/i }))
     timeline = screen.getByRole('table', { name: 'Conversation activity timeline' })
-    expect(timeline.textContent).toContain('settled')
-    expect(timeline.textContent).toContain('call call-success-1')
-    expect(timeline.textContent).toContain('tool kind custom')
-    expect(timeline.textContent).toContain('run')
-    expect(timeline.textContent).toContain('delivered true')
-    expect(timeline.textContent).toContain('preview ready')
+    expect(within(timeline).getByText(/preview ready/)).not.toBeVisible()
+    job = timelineJob(timeline, 'run')
+    expect(job.getByText('settled')).toBeVisible()
+    expect(job.getByText('call-success-1')).toBeVisible()
+    expect(job.getByText('custom', { exact: true })).toBeVisible()
+    expect(job.getByText('Delivered')).toBeVisible()
+    expect(job.getByText(/preview ready/)).toBeVisible()
 
     app.rerender(createElement(App, { data: reopenedView }))
     timeline = screen.getByRole('table', { name: 'Conversation activity timeline' })
-    expect(timeline.textContent).toContain('call call-success-1')
-    expect(timeline.textContent).toContain('tool kind custom')
-    expect(timeline.textContent).toContain('delivered true')
-    expect(timeline.textContent).toContain('preview ready')
+    job = timelineJob(timeline, 'run')
+    expect(job.getByText('call-success-1')).toBeVisible()
+    expect(job.getByText('custom', { exact: true })).toBeVisible()
+    expect(job.getByText('Delivered')).toBeVisible()
+    expect(job.getByText(/preview ready/)).toBeVisible()
   })
 
   it('reopens a cancelled custom job with its retained terminal output', () => {
@@ -170,13 +183,11 @@ describe('web outcome integration', () => {
     // receives each deterministic server snapshot (including after reopen).
     const app = render(createElement(App, { data: toViewModel(runningState) }))
     fireEvent.click(screen.getByRole('link', { name: /timeline/i }))
-    expect(screen.getByRole('table', { name: 'Conversation activity timeline' }).textContent)
-      .toContain('custom:render_preview')
-    expect(screen.getByRole('table', { name: 'Conversation activity timeline' }).textContent)
-      .toContain('tool kind custom')
+    let timeline = screen.getByRole('table', { name: 'Conversation activity timeline' })
+    expect(timelineJob(timeline, 'custom:render_preview').getByText('custom', { exact: true })).toBeVisible()
 
     app.rerender(createElement(App, { data: cancelledView }))
-    let timeline = screen.getByRole('table', { name: 'Conversation activity timeline' })
+    timeline = screen.getByRole('table', { name: 'Conversation activity timeline' })
     expect(timeline.textContent).toContain('cancelled')
     expect(timeline.textContent).toContain('operator requested cancellation')
 
@@ -187,12 +198,13 @@ describe('web outcome integration', () => {
 
     app.rerender(createElement(App, { data: afterLateView }))
     timeline = screen.getByRole('table', { name: 'Conversation activity timeline' })
-    expect(timeline.textContent).toContain('call call-custom-1')
-    expect(timeline.textContent).toContain('tool kind custom')
-    expect(timeline.textContent).toContain('delivered true')
-    expect(timeline.textContent).toContain('cancelled')
-    expect(timeline.textContent).toContain('operator requested cancellation')
-    expect(timeline.textContent).not.toContain('late provider success')
+    const job = timelineJob(timeline, 'custom:render_preview')
+    expect(job.getByText('call-custom-1')).toBeVisible()
+    expect(job.getByText('custom', { exact: true })).toBeVisible()
+    expect(job.getByText('Delivered')).toBeVisible()
+    expect(job.getByText('cancelled', { exact: true })).toBeVisible()
+    expect(job.getByText(/operator requested cancellation/)).toBeVisible()
+    expect(job.queryByText(/late provider success/)).toBeNull()
   })
 
   it('renders additive outcomes, ordered progress/messages, and distinct child identities', () => {

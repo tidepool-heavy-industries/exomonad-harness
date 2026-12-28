@@ -1,0 +1,17 @@
+.support-table { width: 100%; table-layout: fixed; border-collapse: collapse; overflow-wrap: anywhere; }
+.support-table th, .support-table td { padding: .65rem .5rem; border-bottom: 1px solid var(--line); text-align: start; vertical-align: top; }
+.support-table tbody tr:nth-child(even), .support-list > li:nth-child(even) { background: var(--panel); }
+.support-table th:first-child { width: 55%; }
+.support-table tr[data-current] > :first-child { border-inline-start: 3px solid var(--accent); }
+.support-list { list-style: none; margin: 0; padding: 0; }
+.support-list > li { padding: .75rem .5rem; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
+.support-payload { margin: 0 0 .35rem; white-space: pre-wrap; }
+.support-meta { display: block; color: var(--muted); font-size: .85em; }
+.support-links { display: flex; gap: 4px 12px; flex-wrap: wrap; align-items: center; margin-block: .25rem; }
+.support-details { margin-block-start: .4rem; color: var(--muted); }
+.support-details summary { width: fit-content; cursor: pointer; }
+.support-details dl { margin-block: .4rem; }
+.support-details dt { margin-block-start: .25rem; font-weight: 600; }
+.support-details dd { color: var(--ink); margin-inline-start: 0; }
+.support-details pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+.support-details p { margin-block: .4rem; }

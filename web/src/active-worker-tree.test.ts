@@ -1,53 +1,66 @@
 import { describe, expect, it } from 'vitest'
-import { layoutActiveWorkers } from './active-worker-tree'
-import type { HarnessViewModel } from './view-model'
+import { buildActiveWorkerTree, workerTreeNodeLimit, type WorkerActor } from './active-worker-tree'
 
-type Actor = NonNullable<HarnessViewModel['actors']>[number]
-const actor = (name: string, lifecycle = 'waiting', parentIdentity: Actor['parentIdentity'] = null, run = 'run'): Actor => ({
+const identity = (name: string, run = 'run') => ({ run, actor: name, incarnation: 'incarnation-1' })
+const actor = (name: string, lifecycle = 'waiting', parentIdentity: WorkerActor['parentIdentity'] = null, run = 'run'): WorkerActor => ({
   id: JSON.stringify([run, name, 'incarnation-1']), name, run, incarnation: 'incarnation-1', parentIdentity,
   kind: 'model', lifecycle,
 })
-const identity = (name: string, run = 'run') => ({ run, actor: name, incarnation: 'incarnation-1' })
 
-describe('layoutActiveWorkers', () => {
-  it('uses exact parent identities and retains unavailable ancestors for active descendants', () => {
+describe('buildActiveWorkerTree', () => {
+  it('keeps an exact retired ancestor and disambiguates a live actor at the same path', () => {
     const retiredParent = actor('/parent', 'retired')
     const activeChild = actor('/parent/child', 'running', identity('/parent'))
     const samePathOtherIncarnation = { ...actor('/parent', 'waiting'), id: 'replacement', incarnation: 'incarnation-2' }
     const otherRun = actor('/elsewhere', 'running', null, 'old-run')
 
-    const layout = layoutActiveWorkers([retiredParent, activeChild, samePathOtherIncarnation, otherRun], 'run')
-    expect(layout.nodes.map(node => node.actor.name)).toEqual(['/parent/child', '/parent', '/parent'])
-    const child = layout.nodes.find(node => node.actor.name === '/parent/child')
-    const oldParent = layout.nodes.find(node => node.actor.incarnation === 'incarnation-1' && node.context)
-    expect(child?.parentKey).toBe(oldParent?.key)
-    expect(oldParent?.context).toBe(true)
-    expect(layout.nodes.find(node => node.actor.id === 'replacement')?.context).toBe(false)
-    expect(layout.nodes.some(node => node.actor.run !== 'run')).toBe(false)
+    const tree = buildActiveWorkerTree([retiredParent, activeChild, samePathOtherIncarnation, otherRun], 'run')
+    expect(tree.count).toBe(3)
+    expect(tree.roots).toMatchObject([
+      { actor: samePathOtherIncarnation, children: [], context: false, sharesName: true },
+      { actor: retiredParent, children: [{ actor: activeChild }], context: true, sharesName: true },
+    ])
   })
 
-  it('hides finished actors by default and includes them only when requested', () => {
-    const rows = [actor('/live'), actor('/done', 'retired'), actor('/lost', 'lost')]
-    expect(layoutActiveWorkers(rows, 'run').nodes.map(node => node.actor.name)).toEqual(['/live'])
-    expect(layoutActiveWorkers(rows, 'run', true).nodes.map(node => node.actor.name)).toEqual(['/live', '/done', '/lost'])
+  it('shows other finished workers only when requested and counts each exact identity once', () => {
+    const live = actor('/live')
+    const rows = [live, live, actor('/done', 'retired'), actor('/lost', 'lost')]
+    expect(buildActiveWorkerTree(rows, 'run').roots.map(node => node.actor.name)).toEqual(['/live'])
+    expect(buildActiveWorkerTree(rows, 'run', true).roots.map(node => node.actor.name)).toEqual(['/live', '/done', '/lost'])
   })
 
-  it('marks missing parents and breaks cycles into visible roots', () => {
+  it('marks missing parents and breaks each cycle into a visible root', () => {
     const orphan = actor('/orphan', 'running', identity('/missing'))
     const first = actor('/first', 'running', identity('/second'))
     const second = actor('/second', 'running', identity('/first'))
-    const layout = layoutActiveWorkers([orphan, first, second], 'run')
-    expect(layout.nodes.find(node => node.actor.name === '/orphan')?.lineage).toBe('orphan')
-    expect(layout.nodes.filter(node => node.lineage === 'cycle')).toHaveLength(1)
-    expect(layout.nodes).toHaveLength(3)
-    expect(layout.edges).toHaveLength(1)
+    const self = actor('/self', 'running', identity('/self'))
+    const tree = buildActiveWorkerTree([orphan, first, second, self], 'run')
+    expect(tree.count).toBe(4)
+    expect(tree.roots).toMatchObject([
+      { actor: orphan, lineage: 'orphan', children: [] },
+      { actor: first, lineage: 'cycle', children: [{ actor: second, children: [] }] },
+      { actor: self, lineage: 'cycle', children: [] },
+    ])
   })
 
-  it('bounds the rendered layout and reports omitted actors', () => {
-    const rows = Array.from({ length: 900 }, (_, i) => actor(`/worker-${i}`))
-    const layout = layoutActiveWorkers(rows, 'run', false, 100)
-    expect(layout.nodes).toHaveLength(100)
-    expect(layout.omitted).toBe(800)
-    expect(layout.width).toBeLessThan(400)
+  it('labels omitted parent links and keeps history inside the node limit', () => {
+    const child = actor('/parent/child', 'running', identity('/parent'))
+    const parent = actor('/parent', 'running')
+    const historical = actor('/older', 'lost')
+    const tree = buildActiveWorkerTree([child, parent, historical], 'run', true, 1)
+    expect(tree).toMatchObject({ count: 1, omitted: 2, roots: [{ actor: child, lineage: 'truncated', children: [] }] })
+  })
+
+  it('bounds long chains even when the caller requests a higher limit', () => {
+    const rows = Array.from({ length: 900 }, (_, i) => actor(`/worker-${i}`, 'running', i ? identity(`/worker-${i - 1}`) : null))
+    const tree = buildActiveWorkerTree(rows, 'run', false, 600)
+    expect(tree.count).toBe(workerTreeNodeLimit)
+    expect(tree.omitted).toBe(900 - workerTreeNodeLimit)
+    let [node] = tree.roots
+    for (let i = 0; i < workerTreeNodeLimit; i++) {
+      expect(node?.actor.name).toBe(`/worker-${i}`)
+      node = node?.children[0]
+    }
+    expect(node).toBeUndefined()
   })
 })
