@@ -9,6 +9,8 @@ const haskellCode = '-- λ\nlet prompt = "literal \\n"\n  observe prompt\n'
 it.each([
   { fields: { type: 'custom_tool_call', input: haskellCode }, source: haskellCode },
   { fields: { type: 'custom_tool_call', input: '["a","b"]' }, source: '["a","b"]' },
+  { fields: { type: 'function_call', arguments: JSON.stringify({ source: haskellCode }) }, source: haskellCode },
+  { fields: { type: 'function_call', arguments: { source: haskellCode } }, source: haskellCode },
   { fields: { type: 'function_call', arguments: JSON.stringify({ code: haskellCode }) }, source: haskellCode },
   { fields: { type: 'function_call', arguments: { code: haskellCode } }, source: haskellCode },
   { fields: { type: 'function_call', arguments: JSON.stringify(haskellCode) }, source: haskellCode },
@@ -276,4 +278,18 @@ it('keeps unfamiliar certified items inspectable without falling back to canonic
     if (descriptor) Object.defineProperty(navigator, 'clipboard', descriptor)
     else Reflect.deleteProperty(navigator, 'clipboard')
   }
+})
+
+it.each(['assistant', 'user'])('shows %s message diagnostics only in history or for unfamiliar content', role => {
+  const message = entry({ type: 'message', role, content: 'Hello' })
+  const publication = { sequence: '10', requestId: 'req' }
+  const { rerender } = render(<HistoryItem entry={message} publication={publication} />)
+  expect(screen.getByText('Hello')).toBeVisible()
+  expect(screen.queryByText('Message details')).toBeNull()
+  rerender(<HistoryItem entry={message} />)
+  expect(screen.getByText('Message details')).toBeInTheDocument()
+  const mixed = entry({ type: 'message', role, content: [{ type: 'new-format' }] })
+  rerender(<HistoryItem entry={mixed} publication={publication} />)
+  expect(screen.getByText('Message details')).toBeInTheDocument()
+  expect(screen.getByText(/Unknown content/)).toBeVisible()
 })
