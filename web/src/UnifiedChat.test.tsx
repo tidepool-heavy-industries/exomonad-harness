@@ -4,11 +4,58 @@ import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import UnifiedChat, { decodeUnifiedPage } from './UnifiedChat'
 import { clearConversationViewportRetention } from './useConversationViewport'
 import { clearMountedFormDrafts } from './MountedForm'
+import type { LiveOutput } from './live-output'
 
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); clearMountedFormDrafts(); clearConversationViewportRetention() })
 
 describe('unified conversation pages', () => {
   const origin = { run: 'r', nativeActor: '3', incarnation: '1' }
+  it('keeps older committed previews ahead of the cold history page and current streaming output', async () => {
+    const modelOrigin = { kind: 'embedded' as const, run: 'r', actor: '/worker', incarnation: 'one' }
+    const hash = 'a'.repeat(64)
+    const preview = (requestId: string, itemId: string, text: string, committed: boolean): LiveOutput => ({
+      origin: modelOrigin, requestId, itemId, text, channel: 'assistant', index: '0', version: '1',
+      overflow: false, streaming: !committed, committedHash: committed ? hash : null,
+    })
+    const liveOutput = [preview('old', 'old-item', 'Older committed preview', true),
+      preview('old', 'unfinished-item', 'Incomplete ancestor preview', false),
+      preview('recent', 'other-item', 'Unmatched retained-request preview', true),
+      preview('unknown', 'unknown-item', 'Unplaced committed preview', true),
+      preview('head', 'head-item', 'Current streaming preview', false)]
+    const retained = (sequence: number, requestId: string, text: string, id: string) => ({
+      kind: 'message', sequence: String(sequence), requestId, position: '0', hash, providerItemId: id,
+      tool: null, inputOperation: null, item: { type: 'message', role: 'assistant', id, content: text },
+    })
+    const entries = Array.from({ length: 50 }, (_, index) => retained(index + 2, 'recent', `Retained reply ${index + 1}`, `item-${index}`))
+    const requests = new Map([
+      ['old', { id: 'old', parentId: null, state: 'completed' }],
+      ['gap', { id: 'gap', parentId: 'old', state: 'completed' }],
+      ['recent', { id: 'recent', parentId: 'gap', state: 'completed' }],
+      ['head', { id: 'head', parentId: 'recent', state: 'running' }],
+    ])
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const before = new URL(String(input), 'http://localhost').searchParams.get('before')
+      return new Response(JSON.stringify({ origin, cutoverSequence: '0', legacyHistory: false, nextAfter: null,
+        entries: before ? [retained(1, 'old', 'Older durable reply', 'old-item')] : entries, previousBefore: before ? null : '2' }))
+    }))
+    render(<UnifiedChat origin={origin} modelOrigin={modelOrigin} requestId="head" requests={requests}
+      liveOutput={liveOutput} ready active={false} />)
+
+    const firstRetained = await screen.findByText('Retained reply 1')
+    const latestRetained = screen.getByText('Retained reply 50')
+    const isBefore = (first: Element, second: Element) => Boolean(first.compareDocumentPosition(second) & Node.DOCUMENT_POSITION_FOLLOWING)
+    expect(isBefore(screen.getByText('Older committed preview'), firstRetained)).toBe(true)
+    expect(isBefore(latestRetained, screen.getByText('Incomplete ancestor preview'))).toBe(true)
+    expect(isBefore(latestRetained, screen.getByText('Unmatched retained-request preview'))).toBe(true)
+    expect(isBefore(latestRetained, screen.getByText('Unplaced committed preview'))).toBe(true)
+    expect(isBefore(latestRetained, screen.getByText('Current streaming preview'))).toBe(true)
+
+    fireEvent.click(screen.getByRole('button', { name: 'Load older messages' }))
+    expect(isBefore(await screen.findByText('Older durable reply'), firstRetained)).toBe(true)
+    expect(screen.queryByText('Older committed preview')).toBeNull()
+    expect(screen.getByText('Current streaming preview')).toBeVisible()
+  })
+
   it('clears the pending form indicator from the HTTP response and does not regress on a stale history refresh', async () => {
     const form = { sequence: '1', revisionSequence: '1', opening: { origin, mountId: 'response', execution: { kind: 'actor_program' }, conversation: null,
       form: { version: 1, root: { kind: 'text', id: 'name', label: 'Project', initial: null } } }, state: 'open', attemptId: null, draft: null, errors: [], answer: null }

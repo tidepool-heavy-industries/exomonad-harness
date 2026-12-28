@@ -82,8 +82,26 @@ export function boundEntries(entries: readonly UnifiedEntry[], keep: 'oldest' | 
   if (keep === 'latest') selected.reverse()
   return { entries: selected, trimmed: selected.length !== entries.length }
 }
+
+type RequestLinks = ReadonlyMap<string, { parentId?: string | null }>
+
+/** Follow request links past every retained occurrence on the oldest row's lineage. */
+function ancestorsOutsidePage(entries: readonly UnifiedEntry[], requests?: RequestLinks): ReadonlySet<string> {
+  const older = new Set<string>()
+  if (!requests) return older
+  const retained = new Set(entries.flatMap(entry => entry.kind === 'message' || entry.kind === 'oversized' ? [entry.requestId] : []))
+  const seen = new Set<string>()
+  for (let request: string | null | undefined = retained.values().next().value; request; request = requests.get(request)?.parentId) {
+    if (seen.has(request)) return new Set()
+    seen.add(request)
+    if (retained.has(request)) older.clear()
+    else older.add(request)
+  }
+  return older
+}
+
 /** Presentation joins only issuer evidence and exact provider item identity. */
-export function projectTimeline(origin: ActorOutputOrigin, entries: readonly UnifiedEntry[], live: readonly LiveOutput[], modelOrigin?: OutputOrigin) {
+export function projectTimeline(origin: ActorOutputOrigin, entries: readonly UnifiedEntry[], live: readonly LiveOutput[], modelOrigin?: OutputOrigin, pagedRequests?: RequestLinks) {
   const originId = actorOutputKey(origin)
   const modelId = modelOrigin && originKey(modelOrigin)
   const groups = new Map<string, LiveOutput[]>()
@@ -137,6 +155,16 @@ export function projectTimeline(origin: ActorOutputOrigin, entries: readonly Uni
     if (result) return result
     return { kind: 'entry', key, entry }
   })
-  for (const [key, output] of groups) if (!consumed.has(key)) rows.push({ kind: 'live', key, live: output.sort((a, b) => compareDecimal(a.version, b.version) || outputKey(a).localeCompare(outputKey(b))) })
-  return { rows, previewKeys: new Set(groups.keys()) }
+  const olderRequests = ancestorsOutsidePage(entries, pagedRequests)
+  const olderPreviews: TimelineRow[] = []
+  for (const [key, output] of groups) {
+    if (consumed.has(key)) continue
+    const row: TimelineRow = { kind: 'live', key, live: output.sort((a, b) => compareDecimal(a.version, b.version) || outputKey(a).localeCompare(outputKey(b))) }
+    // Completed previews outside the page still represent older work. Unplaced
+    // and in-flight previews remain visible at the tail until history can join them.
+    const older = olderRequests.has(output[0]!.requestId) && output.every(item => item.committedHash && !item.streaming)
+    if (older) olderPreviews.push(row)
+    else rows.push(row)
+  }
+  return { rows: [...olderPreviews, ...rows], previewKeys: new Set(groups.keys()) }
 }

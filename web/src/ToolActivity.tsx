@@ -9,7 +9,7 @@ import type { HarnessViewModel } from './view-model'
 import { originKey, type LiveOutput, type OutputOrigin } from './live-output'
 import { isNotebookActivity } from './tool-sequences'
 
-export type ExchangeObservation = Pick<HarnessViewModel['timeline'][number], 'id' | 'state' | 'detail' | 'failure' | 'startedAtMs' | 'endedAtMs'>
+export type ExchangeObservation = Pick<HarnessViewModel['timeline'][number], 'id' | 'state' | 'detail' | 'failure' | 'startedAtMs' | 'endedAtMs' | 'parentId'>
 export type ToolJobObservation = HarnessViewModel['timeline'][number]
 
 export interface ToolJobIndex {

@@ -53,8 +53,9 @@ function UnifiedChatView({ viewportRef, contentRef, viewportKey, origin, request
   const outputOriginId = actorOutputKey(origin)
   const scopedOutput = useMemo(() => modelId ? liveOutput.filter(item => originKey(item.origin) === modelId) : noOutput, [liveOutput, modelId])
   const jobIndex = useMemo(() => indexToolJobs(jobs, modelOrigin), [jobs, modelId])
+  const pagedRequests = older !== null ? requests : undefined
   const { rows, groups, rowIndex, memories, finals, publications } = useMemo(() => {
-    const projected = projectTimeline(origin, entries, scopedOutput, modelOrigin)
+    const projected = projectTimeline(origin, entries, scopedOutput, modelOrigin, pagedRequests)
     // Window eviction cannot revoke an exact publication already rendered here.
     const finals = new Set([...observedFinals.current].filter(key => projected.previewKeys.has(key)))
     for (const row of projected.rows) if (row.kind !== 'live' && projected.previewKeys.has(row.key)) finals.add(row.key)
@@ -67,7 +68,7 @@ function UnifiedChatView({ viewportRef, contentRef, viewportKey, origin, request
       ? group
       : { ...group, memories: group.rows.map(row => memories.get(row.key)!) })
     return { rows, groups, rowIndex, memories, finals, publications }
-  }, [entries, scopedOutput, outputOriginId, modelId])
+  }, [entries, scopedOutput, outputOriginId, modelId, pagedRequests])
   useLayoutEffect(() => {
     committedRows.current = rowIndex
     rowMemory.current = memories
