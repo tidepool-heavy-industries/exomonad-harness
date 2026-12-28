@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useState, type MouseEvent } from 'react';
 import type { RouteState, Screen } from './client-contract';
 
 const keys = ['view', 'run', 'actor', 'incarnation', 'conversation', 'global', 'request', 'sender', 'recipient', 'type'] as const;
@@ -139,6 +139,14 @@ export function routeUrl(route: RouteState, base: URL): URL {
     if (value) url.searchParams.set(key, value);
   });
   return url;
+}
+
+export function handleNavigationClick(event: MouseEvent<HTMLAnchorElement>, navigate: () => void) {
+  const { target } = event.currentTarget;
+  if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey
+    || (target && target.toLowerCase() !== '_self') || event.currentTarget.hasAttribute('download')) return;
+  event.preventDefault();
+  navigate();
 }
 
 export function useRoute() {

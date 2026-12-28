@@ -1,8 +1,37 @@
-import { act, renderHook } from '@testing-library/react';
+import { act, fireEvent, render, renderHook, screen } from '@testing-library/react';
+import { createElement, type MouseEvent } from 'react';
 import { describe, expect, it, vi } from 'vitest';
-import { defaultRoute, parseRoute, routeUrl, useRoute } from './navigation';
+import { defaultRoute, handleNavigationClick, parseRoute, routeUrl, useRoute } from './navigation';
 
 describe('native route codec', () => {
+  it('leaves modified clicks, explicit targets, downloads and handled clicks to the anchor', () => {
+    const navigate = vi.fn();
+    const mount = (extra: { target?: string; download?: string; handled?: boolean } = {}) => {
+      const { handled, ...attributes } = extra;
+      return createElement('a', {
+        role: 'link', ...attributes,
+        onClick(event: MouseEvent<HTMLAnchorElement>) {
+          if (handled) event.preventDefault();
+          handleNavigationClick(event, navigate);
+        },
+      }, 'Destination');
+    };
+    const { rerender } = render(mount());
+    const link = screen.getByRole('link', { name: 'Destination' });
+    for (const options of [{ metaKey: true }, { ctrlKey: true }, { shiftKey: true }, { altKey: true }, { button: 1 }])
+      expect(fireEvent.click(link, options)).toBe(true);
+    rerender(mount({ target: '_blank' }));
+    expect(fireEvent.click(link)).toBe(true);
+    rerender(mount({ download: '' }));
+    expect(fireEvent.click(link)).toBe(true);
+    rerender(mount({ handled: true }));
+    expect(fireEvent.click(link)).toBe(false);
+    expect(navigate).not.toHaveBeenCalled();
+    rerender(mount());
+    expect(fireEvent.click(link)).toBe(false);
+    expect(navigate).toHaveBeenCalledOnce();
+  });
+
   it('skips identical history entries while retaining replacement and canonicalization', () => {
     window.history.replaceState(null, '', '/tree');
     const push = vi.spyOn(window.history, 'pushState');
