@@ -181,6 +181,14 @@ struct FunctionResultsHost {
 struct Admission;
 impl AdmissionGuard for Admission {}
 
+fn astra_identity() -> HostIdentity {
+    HostIdentity {
+        run: "astra-http".into(),
+        actor: AgentPath("/root".into()),
+        incarnation: "owner".into(),
+    }
+}
+
 #[async_trait::async_trait]
 impl HostActor for FunctionResultsHost {
     fn identity(&self) -> &HostIdentity {
@@ -225,11 +233,7 @@ async fn setup_astra(
             .with_native_text_fields(HashMap::from([("haskell".into(), "source".into())]))
             .unwrap();
     }
-    let identity = HostIdentity {
-        run: "astra-http".into(),
-        actor: AgentPath("/root".into()),
-        incarnation: "owner".into(),
-    };
+    let identity = astra_identity();
     let host = Arc::new(FunctionResultsHost {
         identity: identity.clone(),
         surface: Arc::new(
@@ -367,7 +371,7 @@ async fn http_astra_native_text_replays_legacy_function_history_and_preserves_mi
                 ),
         );
         let (runner, script, effects) =
-            setup_astra(store, vec![first, Reply::complete()], false).await;
+            setup_astra(store.clone(), vec![first, Reply::complete()], false).await;
         let completed = runner
             .run_embedded(None, vec![], cancellation.clone(), mailbox())
             .await
@@ -376,6 +380,16 @@ async fn http_astra_native_text_replays_legacy_function_history_and_preserves_mi
         assert_eq!(
             script.requests.lock().unwrap()[0].1["tools"][0]["tools"][1]["type"],
             "function"
+        );
+        assert!(
+            store
+                .settle_embedded_round(
+                    &astra_identity(),
+                    None,
+                    &completed.head_request,
+                    crate::store::EmbeddedRoundOutcome::Completed,
+                )
+                .unwrap()
         );
         completed.head_request
     };
@@ -539,12 +553,9 @@ async fn http_astra_native_text_refuses_explicit_unfinished_final_calls_before_a
         assert_eq!(requests.len(), 1);
         assert!(
             store
-                .recorded_operation_for_request(
-                    &requests[0].0,
-                    &crate::model::CallId("unfinished-call".into()),
-                )
+                .claims_on_branch_lineage(&requests[0].0, "/root")
                 .unwrap()
-                .is_none()
+                .is_empty()
         );
     }
 }
