@@ -341,6 +341,7 @@ pub struct EmbeddedToolManifest {
     kinds: HashMap<String, ToolKind>,
     scheduling: HashMap<String, ToolScheduling>,
     text_fields: HashMap<String, String>,
+    native_text_tools: std::collections::HashSet<String>,
 }
 
 impl EmbeddedToolManifest {
@@ -399,6 +400,7 @@ impl EmbeddedToolManifest {
             kinds,
             scheduling,
             text_fields: HashMap::new(),
+            native_text_tools: std::collections::HashSet::new(),
         })
     }
 
@@ -453,6 +455,35 @@ impl EmbeddedToolManifest {
         Ok(manifest)
     }
 
+    /// Opt strict function declarations into native freeform text on supported
+    /// FunctionResults requests. The dispatcher receives `ToolInput::Custom`.
+    pub fn with_native_text_fields(
+        mut self,
+        fields: HashMap<String, String>,
+    ) -> Result<Self, EmbeddedError> {
+        for (name, field) in &fields {
+            let valid = !field.is_empty()
+                && self.tools.iter().any(|tool| {
+                    tool["name"] == name.as_str()
+                        && tool["type"] == "function"
+                        && tool["parameters"]
+                            == serde_json::json!({
+                                "type": "object",
+                                "properties": {field: {"type": "string"}},
+                                "required": [field],
+                                "additionalProperties": false,
+                            })
+                });
+            if !valid {
+                return Err(EmbeddedError::Surface(format!(
+                    "native text requires one required unconstrained string field for {name}"
+                )));
+            }
+        }
+        self.native_text_tools = fields.into_keys().collect();
+        Ok(self)
+    }
+
     pub fn tools(&self) -> &crate::transport::ToolManifest {
         &self.tools
     }
@@ -489,6 +520,24 @@ impl ToolSurface {
 
     /// Publish wire declarations and their exact decoder as one installation.
     pub fn with_encoding(&self, profile: ToolEncodingProfile) -> Result<Self, EmbeddedError> {
+        self.project_encoding(profile, false)
+    }
+
+    /// Select the wire declarations for the same route and model as inference.
+    pub fn with_request_encoding(
+        &self,
+        profile: ToolEncodingProfile,
+        route: crate::transport::ResponsesRoute,
+        model: &str,
+    ) -> Result<Self, EmbeddedError> {
+        self.project_encoding(profile, route.supports_function_results_native_text(model))
+    }
+
+    fn project_encoding(
+        &self,
+        profile: ToolEncodingProfile,
+        native_text: bool,
+    ) -> Result<Self, EmbeddedError> {
         if self.encoding.is_some() {
             return Err(EmbeddedError::Surface(
                 "tool surface already encoded".into(),
@@ -502,7 +551,8 @@ impl ToolSurface {
                 encoding: None,
             });
         }
-        let (manifest, encoding) = EncodingMap::project(&self.manifest, profile)?;
+        let (manifest, encoding) =
+            EncodingMap::project_with_native_text(&self.manifest, profile, native_text)?;
         Ok(Self {
             version: self.version.clone(),
             manifest: Arc::new(manifest),
@@ -863,19 +913,41 @@ struct PinnedProvider {
     host: Arc<dyn HostActor>,
     surface: Arc<ToolSurface>,
 }
+impl BoundProvider {
+    async fn snapshot(
+        &self,
+        profile: ToolEncodingProfile,
+        request: Option<(crate::transport::ResponsesRoute, &str)>,
+    ) -> Result<Option<Arc<dyn Provider>>, ProviderError> {
+        let profile = self.host.tool_encoding_profile().unwrap_or(profile);
+        let surface = self
+            .host
+            .tool_surface()
+            .await
+            .map_err(|error| match error {
+                EmbeddedError::AdmissionClosed => ProviderError::RequestAdmissionClosed,
+                error => ProviderError::Tool(error.to_string().into()),
+            })?;
+        let surface = match request {
+            Some((route, model)) => surface.with_request_encoding(profile, route, model),
+            None => surface.with_encoding(profile),
+        }
+        .map_err(|error| ProviderError::Tool(error.to_string().into()))?;
+        Ok(Some(Arc::new(PinnedProvider {
+            store: self.store.clone(),
+            host: self.host.clone(),
+            surface: Arc::new(surface),
+        })))
+    }
+}
 impl PinnedProvider {
     fn admits_call_kind(&self, name: &str, kind: ToolKind) -> bool {
-        match self.surface.manifest.kinds.get(name) {
-            Some(declared) => *declared == kind,
-            None => {
-                kind == ToolKind::Function
-                    && self
-                        .surface
-                        .encoding
-                        .as_ref()
-                        .is_some_and(|map| map.profile() == ToolEncodingProfile::FunctionResults)
-            }
+        if let Some(map) = &self.surface.encoding
+            && map.profile() == ToolEncodingProfile::FunctionResults
+        {
+            return map.admits_function_result_kind(name, kind);
         }
+        self.surface.manifest.kinds.get(name) == Some(&kind)
     }
     async fn validate(
         &self,
@@ -1072,25 +1144,16 @@ impl Provider for BoundProvider {
         &self,
         profile: ToolEncodingProfile,
     ) -> Result<Option<Arc<dyn Provider>>, ProviderError> {
-        let profile = self.host.tool_encoding_profile().unwrap_or(profile);
-        let surface = self
-            .host
-            .tool_surface()
+        self.snapshot(profile, None).await
+    }
+
+    async fn request_snapshot_for_model(
+        &self,
+        route: crate::transport::ResponsesRoute,
+        model: &str,
+    ) -> Result<Option<Arc<dyn Provider>>, ProviderError> {
+        self.snapshot(route.tool_encoding_profile(), Some((route, model)))
             .await
-            .map_err(|error| match error {
-                EmbeddedError::AdmissionClosed => ProviderError::RequestAdmissionClosed,
-                error => ProviderError::Tool(error.to_string().into()),
-            })?;
-        let surface = Arc::new(
-            surface
-                .with_encoding(profile)
-                .map_err(|e| ProviderError::Tool(e.to_string().into()))?,
-        );
-        Ok(Some(Arc::new(PinnedProvider {
-            store: self.store.clone(),
-            host: self.host.clone(),
-            surface,
-        })))
     }
     fn tools(&self) -> Vec<Value> {
         // Embedded tools are obtained from the asynchronous request snapshot.

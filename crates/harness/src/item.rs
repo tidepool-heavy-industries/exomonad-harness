@@ -106,6 +106,12 @@ impl Item {
             .filter(|value| !value.is_empty())
             .ok_or("missing tool name")?;
         let input = if kind == "custom_tool_call" {
+            if matches!(
+                object.get("status").and_then(Value::as_str),
+                Some("in_progress" | "incomplete")
+            ) {
+                return Err("unfinished custom tool call");
+            }
             ToolInput::Custom(
                 object
                     .get("input")

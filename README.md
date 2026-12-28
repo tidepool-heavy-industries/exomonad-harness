@@ -139,12 +139,16 @@ settlement is refused before claim or dispatch. Output JSON, tool names,
 schema equality, passive replay and Store reopen issue no terminal authority.
 
 An embedded host can install `ToolEncodingProfile::FunctionResults` through
-`HostActor::tool_encoding_profile`. This contract advertises flat function tools,
+`HostActor::tool_encoding_profile`. This contract advertises flat tool declarations,
 starts independent handlers as completed calls arrive, and waits for every
 actual result before the next inference. A domain launch receipt is a result;
 Harness does not invent task receipts for a still-running handler. Scheduling
-remains host-owned and independent of result delivery. Custom tools are refused
-at installation under this profile; other hosts retain their native encodings.
+remains host-owned and independent of result delivery. A host can opt an admitted
+single-string function into native text using `EmbeddedToolManifest::with_native_text_fields`.
+ChatGPT-plan requests for `gpt-6.3-astra` advertise that tool as freeform text;
+the dispatch receives the exact text and settles through the same result contract.
+Other routes and models use the installed function schema. The issued surface
+records the expected call kind by name for live dispatch and replay.
 
 Function call identity is parsed independently of arguments. Malformed JSON,
 missing arguments and non-object arguments retain `ToolInput::InvalidFunction`

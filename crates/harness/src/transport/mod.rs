@@ -379,7 +379,7 @@ fn diagnostic_suffix(diagnostic: Option<&HttpDiagnostic>) -> String {
 pub enum ToolEncodingProfile {
     Native,
     FunctionOnlyExplicitDelivery,
-    /// Flat function arguments; every invocation delivers its actual result
+    /// Every invocation delivers its actual result
     /// before the next inference, independently of handler start scheduling.
     FunctionResults,
 }
@@ -396,11 +396,14 @@ impl ToolEncodingProfile {
             return Ok(());
         }
         let name = item.0["name"].as_str().unwrap_or("");
-        if item.0["type"] != "function_call"
+        let function_results = self == Self::FunctionResults;
+        let custom = function_results && item.0["type"] == "custom_tool_call";
+        if (item.0["type"] != "function_call" && !custom)
             || item.0.get("namespace").is_some_and(|namespace| {
-                self != Self::FunctionResults || namespace.as_str() != Some("functions")
+                !function_results || namespace.as_str() != Some("functions")
             })
             || item.0.get("async").is_some()
+            || (custom && item.0.get("delivery").is_some())
             || name.is_empty()
             || name.len() > 128
             || !name
@@ -440,6 +443,10 @@ impl ResponsesRoute {
                 ToolEncodingProfile::FunctionOnlyExplicitDelivery
             }
         }
+    }
+
+    pub(crate) fn supports_function_results_native_text(self, model: &str) -> bool {
+        self == Self::ChatGptPlan && model == "gpt-6.3-astra"
     }
     /// The implemented wire profile, independent of requested model spelling.
     pub const fn supports_plaintext_reasoning_edits(self) -> bool {

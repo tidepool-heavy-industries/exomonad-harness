@@ -16,6 +16,7 @@ pub(crate) struct EncodingMap {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Encoding {
     Identity,
+    NativeText,
     Text { field: String, delivery: bool },
     Arguments,
 }
@@ -27,6 +28,14 @@ impl EncodingMap {
     pub(crate) fn project(
         manifest: &EmbeddedToolManifest,
         profile: ToolEncodingProfile,
+    ) -> Result<(EmbeddedToolManifest, Self), EmbeddedError> {
+        Self::project_with_native_text(manifest, profile, false)
+    }
+
+    pub(super) fn project_with_native_text(
+        manifest: &EmbeddedToolManifest,
+        profile: ToolEncodingProfile,
+        native_text: bool,
     ) -> Result<(EmbeddedToolManifest, Self), EmbeddedError> {
         let mut tools = manifest.tools.to_vec();
         let mut rows = BTreeMap::new();
@@ -59,10 +68,15 @@ impl EncodingMap {
                         "function-results contract requires a function tool: {name}"
                     )));
                 }
-                tool.as_object_mut()
-                    .expect("admitted declaration")
-                    .remove("async");
-                rows.insert(name, Encoding::Identity);
+                let encoding = if native_text && manifest.native_text_tools.contains(&name) {
+                    *tool = json!({"type":"custom", "name":name,
+                        "description":tool["description"].as_str().unwrap_or(""),
+                        "format":{"type":"text"}});
+                    Encoding::NativeText
+                } else {
+                    Encoding::Identity
+                };
+                rows.insert(name, encoding);
                 continue;
             }
             let delivery = manifest.scheduling.get(&name).copied().unwrap_or_default()
@@ -85,7 +99,7 @@ impl EncodingMap {
                 let (field, schema) = match &encoding {
                     Encoding::Text { field, .. } => (field.clone(), json!({"type":"string"})),
                     Encoding::Arguments => ("arguments".into(), tool["parameters"].clone()),
-                    Encoding::Identity => unreachable!(),
+                    Encoding::Identity | Encoding::NativeText => unreachable!(),
                 };
                 let mut properties = serde_json::Map::new();
                 properties.insert(field.clone(), schema);
@@ -128,13 +142,14 @@ impl EncodingMap {
         name: &str,
         input: ToolInput,
     ) -> Result<(ToolInput, Option<ToolExecution>), ProviderError> {
-        if self.profile == ToolEncodingProfile::FunctionResults {
-            // The actor owns argument and unknown-name refusal. This contract
-            // has no transport envelope to unwrap or validate.
-            return Ok((input, Some(ToolExecution::Synchronous)));
-        }
         let fail =
             || ProviderError::Tool(format!("invalid installed tool envelope for {name}").into());
+        if self.profile == ToolEncodingProfile::FunctionResults {
+            if !self.admits_function_result_kind(name, input.kind()) {
+                return Err(fail());
+            }
+            return Ok((input, Some(ToolExecution::Synchronous)));
+        }
         let row = self.rows.get(name).ok_or_else(fail)?;
         if matches!(row, Encoding::Identity) {
             return Ok((input, None));
@@ -180,8 +195,20 @@ impl EncodingMap {
         Ok((input, Some(execution)))
     }
 
+    pub(super) fn admits_function_result_kind(&self, name: &str, kind: ToolKind) -> bool {
+        // Identity rows in earlier FunctionResults installations are functions.
+        // Unknown function names still reach the actor's ordinary refusal path.
+        let native_text = matches!(self.rows.get(name), Some(Encoding::NativeText));
+        native_text == (kind == ToolKind::Custom)
+    }
+
     pub(crate) fn execution(&self, call: &ToolCall) -> Result<ToolExecution, ProviderError> {
         if self.profile == ToolEncodingProfile::FunctionResults {
+            if !self.admits_function_result_kind(&call.name, call.input.kind()) {
+                return Err(ProviderError::Tool(
+                    "call does not match issuing tool surface".into(),
+                ));
+            }
             return Ok(ToolExecution::Synchronous);
         }
         self.decode(&call.name, call.input.clone())
@@ -276,6 +303,78 @@ mod tests {
             HashMap::from([("notebook".into(), "source".into())]),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn native_text_projection_requires_an_opted_in_plain_string_and_the_astra_route() {
+        use crate::transport::ResponsesRoute;
+
+        let parameters = json!({"type":"object", "properties":{"source":{"type":"string"}},
+            "required":["source"], "additionalProperties":false});
+        let schema = harness_schema::FunctionToolSchema::new(parameters.clone()).unwrap();
+        let tools = ["cell", "structured"].map(|name| {
+            json!({"type":"function", "name":name, "description":"same host",
+                "parameters":parameters, "strict":true})
+        });
+        for (name, field) in [("unknown", "source"), ("cell", "other")] {
+            assert!(
+                EmbeddedToolManifest::new(tools.to_vec())
+                    .unwrap()
+                    .with_native_text_fields(HashMap::from([(name.into(), field.into())]))
+                    .is_err()
+            );
+        }
+        let manifest = EmbeddedToolManifest::new(tools.to_vec())
+            .unwrap()
+            .with_function_schemas(&HashMap::from([
+                ("cell".into(), schema.clone()),
+                ("structured".into(), schema),
+            ]))
+            .unwrap()
+            .with_native_text_fields(HashMap::from([("cell".into(), "source".into())]))
+            .unwrap();
+        let source = "  λ \"雪\"\n";
+        let custom = ToolInput::Custom(source.into());
+        let function = ToolInput::Function(json!({"source":source}));
+        let profile = ToolEncodingProfile::FunctionResults;
+        for (route, model, native) in [
+            (ResponsesRoute::ChatGptPlan, "gpt-6.3-astra", true),
+            (ResponsesRoute::ChatGptPlan, "another-model", false),
+            (ResponsesRoute::DeepSeek, "gpt-6.3-astra", false),
+            (ResponsesRoute::GeminiInteractions, "gpt-6.3-astra", false),
+        ] {
+            let (wire, map) = EncodingMap::project_with_native_text(
+                &manifest,
+                profile,
+                route.supports_function_results_native_text(model),
+            )
+            .unwrap();
+            let retained: EncodingMap = serde_json::from_value(json!(map)).unwrap();
+            if native {
+                assert_eq!(
+                    wire.tools[0],
+                    json!({"type":"custom", "name":"cell",
+                    "description":"same host", "format":{"type":"text"}})
+                );
+                assert_eq!(
+                    retained.decode("cell", custom.clone()).unwrap(),
+                    (custom.clone(), Some(ToolExecution::Synchronous))
+                );
+                assert!(retained.decode("cell", function.clone()).is_err());
+            } else {
+                assert_eq!(wire.tools[0], tools[0]);
+                assert_eq!(
+                    retained.decode("cell", function.clone()).unwrap(),
+                    (function.clone(), Some(ToolExecution::Synchronous))
+                );
+                assert!(retained.decode("cell", custom.clone()).is_err());
+            }
+            assert_eq!(wire.tools[1], tools[1]);
+            assert_eq!(wire.omission, manifest.omission);
+            assert!(retained.decode("structured", custom.clone()).is_err());
+            assert!(retained.decode("unknown", function.clone()).is_ok());
+            assert!(retained.decode("unknown", custom.clone()).is_err());
+        }
     }
 
     #[test]

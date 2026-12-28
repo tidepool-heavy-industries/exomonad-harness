@@ -1703,8 +1703,13 @@ impl<A: Auth, P: Provider + 'static, C: ResponsesTransport> Engine<A, P, C> {
                 .iter()
                 .find_map(Item::configuration_effort)
                 .ok_or(EngineError::MissingEffortPin)?;
+            let route = history.contract.response_contract().0;
+            let continuing_model = history
+                .model
+                .clone()
+                .unwrap_or_else(|| self.config.model.clone());
             let snapshot = tokio::select! {
-                result = self.provider.request_snapshot_with_encoding(history.contract.response_contract().0.tool_encoding_profile()) => result,
+                result = self.provider.request_snapshot_for_model(route, &continuing_model) => result,
                 changed = cancellation.changed() => {
                     if changed.is_err() || *cancellation.borrow() {
                         return Err(EngineError::Cancelled { head_request: Some(parent.clone()) });
@@ -1723,7 +1728,6 @@ impl<A: Auth, P: Provider + 'static, C: ResponsesTransport> Engine<A, P, C> {
             };
             let request_provider: Arc<dyn Provider> =
                 snapshot.unwrap_or_else(|| self.provider.clone());
-            let route = history.contract.response_contract().0;
             let provider_tools = request_provider.tool_manifest(route);
             if request_tools
                 .as_ref()
@@ -1750,10 +1754,6 @@ impl<A: Auth, P: Provider + 'static, C: ResponsesTransport> Engine<A, P, C> {
                 .collect::<HashMap<_, _>>();
             let contract = history.contract.clone();
             let response_finality = contract.response_contract().0.response_finality();
-            let continuing_model = history
-                .model
-                .clone()
-                .unwrap_or_else(|| self.config.model.clone());
             let mut input_occurrences = history.occurrences;
             let mut model_input = history.items;
             let projected = self
@@ -2884,12 +2884,14 @@ impl<A: Auth, P: Provider + 'static, C: ResponsesTransport> Engine<A, P, C> {
             .unwrap_or(&self.config.instructions)
     }
 
-    async fn snapshot_provider(&self) -> Result<Arc<dyn Provider>, EngineError> {
+    async fn snapshot_provider(
+        &self,
+        route: crate::transport::ResponsesRoute,
+        model: &str,
+    ) -> Result<Arc<dyn Provider>, EngineError> {
         Ok(self
             .provider
-            .request_snapshot_with_encoding(
-                self.client.response_contract()?.0.tool_encoding_profile(),
-            )
+            .request_snapshot_for_model(route, model)
             .await?
             .unwrap_or_else(|| self.provider.clone()))
     }
@@ -4797,7 +4799,7 @@ impl<A: Auth, P: Provider + 'static, C: ResponsesTransport> Engine<A, P, C> {
             let cancellation = cancellation.clone();
             Box::pin(async move {
                 let request_provider = self
-                    .snapshot_provider()
+                    .snapshot_provider(route, model)
                     .await
                     .map_err(|error| CompactError::Failed(error.to_string()))?;
                 let request = ResponsesRequest {
@@ -4846,7 +4848,7 @@ impl<A: Auth, P: Provider + 'static, C: ResponsesTransport> Engine<A, P, C> {
             let cancellation = cancellation.clone();
             Box::pin(async move {
                 let request_provider = self
-                    .snapshot_provider()
+                    .snapshot_provider(route, model)
                     .await
                     .map_err(|error| CompactError::Failed(error.to_string()))?;
                 self.project_model_history(

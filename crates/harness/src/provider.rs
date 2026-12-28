@@ -581,6 +581,17 @@ pub trait Provider: Send + Sync {
             ))
         }
     }
+
+    /// Pin the tool surface for the route and model that will receive it.
+    async fn request_snapshot_for_model(
+        &self,
+        route: crate::transport::ResponsesRoute,
+        _model: &str,
+    ) -> Result<Option<Arc<dyn Provider>>, ProviderError> {
+        self.request_snapshot_with_encoding(route.tool_encoding_profile())
+            .await
+    }
+
     fn tool_surface_evidence(&self) -> Option<Value> {
         self.tool_surface_version()
             .map(|version| serde_json::json!({"version":version}))
