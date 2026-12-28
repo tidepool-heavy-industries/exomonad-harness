@@ -1,7 +1,7 @@
 import { test, expect, type Locator, type Page, type APIRequestContext } from '@playwright/test'
 import type { ChatEntry, ChatTool, ChatPage } from '../src/generated/chat'
 import { snapshot, target } from './fixtures.mjs'
-import { control, openFixture, observations } from './support'
+import { control, openFixture, observations, openWorkers, view } from './support'
 const hash = 'a'.repeat(64)
 const modelOrigin = { kind: 'embedded' as const, ...target }
 const origin: ChatPage['origin'] = { run: target.run, nativeActor: '7', incarnation: '1' }
@@ -46,17 +46,22 @@ test('chat groups exact issued tools while result markers keep interleaving chro
   await openChat(page, request, entries)
   const groups = page.getByLabel('Tool activity group', { exact: true })
   await expect(groups).toHaveCount(2)
-  await expect(groups.nth(0).locator('summary').first()).toContainText('Call 1')
-  await expect(groups.nth(0).locator('summary').first()).not.toContainText('exact result')
-  await expect(groups.nth(1).locator('summary').first()).toContainText('Result for call 1')
-  await expect(groups.locator('.tool-source')).toHaveCount(0)
-  await groups.nth(1).locator('summary').first().click()
+  const summaries = groups.locator(':scope > summary')
+  await expect(summaries.nth(0)).toContainText('1 tool call')
+  await expect(summaries.nth(1)).toContainText('Tool results')
+  for (const summary of await summaries.all()) {
+    await expect(summary).not.toContainText(/exact invocation|exact result|other issuance/)
+  }
+  await expect(groups.locator('.tool-source, [data-sequence]')).toHaveCount(0)
+  await expect(page.getByText('Other activity', { exact: true })).toBeVisible()
+  await summaries.nth(1).click()
   const invocation = page.locator('[data-sequence="1"]')
   await expect(invocation).toHaveCount(0)
   await page.getByRole('button', { name: 'Show tool activity' }).click()
   await expect(invocation).toBeFocused()
-  const activity = page.locator('.tool-activity').filter({ has: page.getByRole('heading', { name: /Compile/ }) })
-  await expect(activity).toContainText('Result retained')
+  const activity = page.getByRole('region', { name: 'Compile tool call', exact: true })
+  await expect(activity.getByText('Result retained', { exact: true })).toBeVisible()
+  await expect(activity.locator('.tool-result-excerpt')).toHaveCount(0)
   await activity.getByText('Tool evidence', { exact: true }).click()
   await expect(activity).toContainText('exact invocation')
   await expect(activity).toContainText('exact result')
@@ -67,6 +72,48 @@ test('chat groups exact issued tools while result markers keep interleaving chro
   await expect(page.locator('.tool-result-marker')).toHaveCount(1)
   await expect(page.locator('.tool-result-marker')).toContainText('Compile · call 1')
   expect((await observations(request)).commands).toHaveLength(0)
+})
+
+test('Haskell results appear once under the exact invoking cell', async ({ page, request }) => {
+  const tool: ChatTool = { operation: { origin: modelOrigin, request: 'cell-issuer', call: 'reused-call' },
+    invocation: { request: 'cell-issuer', position: '0', hash } }
+  const result = (sequence: string, output: string, evidence: ChatTool = tool): ChatEntry => ({
+    sequence, kind: 'message', requestId: 'cell-claimant', position: sequence, hash, tool: evidence,
+    providerItemId: null, inputOperation: null, item: { type: 'custom_tool_call_output', call_id: tool.operation.call, output },
+  })
+  await openChat(page, request, [
+    { sequence: '1', kind: 'message', requestId: tool.invocation.request, position: tool.invocation.position,
+      hash: tool.invocation.hash, tool, providerItemId: null, inputOperation: null,
+      item: { type: 'custom_tool_call', call_id: tool.operation.call, name: 'haskell', input: 'display (1 + 2)' } },
+    message(2, 'Message between the call and its retained result'),
+    result('3', 'Exact notebook output'),
+    result('4', 'Same call ID from another request', { operation: { ...tool.operation, request: 'other-issuer' },
+      invocation: { ...tool.invocation, request: 'other-issuer' } }),
+    result('5', 'Same operation with another invocation hash', { ...tool, invocation: { ...tool.invocation, hash: 'b'.repeat(64) } }),
+  ])
+
+  const list = page.getByRole('list', { name: 'Conversation entries', exact: true })
+  const cell = list.locator(':scope > [data-sequence="1"]').getByRole('region', { name: 'haskell tool call', exact: true })
+  await expect(cell.getByRole('heading', { name: 'Haskell', exact: true })).toBeVisible()
+  await expect(cell.getByRole('heading', { name: 'Output', exact: true })).toBeVisible()
+  await expect(cell.locator('[data-sequence="3"]').getByLabel('Result 3', { exact: true })).toHaveText('Exact notebook output')
+  await expect(list.locator('[data-sequence="3"]')).toHaveCount(1)
+  await expect(list.locator(':scope > [data-sequence="2"]')).toContainText('Message between the call and its retained result')
+  await expect(cell.getByRole('button', { name: 'Show raw result item', exact: true })).toHaveCount(0)
+  await cell.getByText('Cell details', { exact: true }).click()
+  await cell.getByRole('button', { name: 'Show raw result item', exact: true }).click()
+  expect(JSON.parse((await cell.getByLabel('Raw result item', { exact: true }).textContent())!)).toMatchObject({
+    call_id: tool.operation.call, output: 'Exact notebook output',
+  })
+
+  const unmatched = list.getByLabel('Tool activity group', { exact: true })
+  await expect(unmatched).toHaveCount(1)
+  await expect(unmatched.locator('[data-sequence]')).toHaveCount(0)
+  await unmatched.locator(':scope > summary').click()
+  await expect(unmatched.locator('[data-sequence="4"]')).toContainText('Same call ID from another request')
+  await expect(unmatched.locator('[data-sequence="5"]')).toContainText('Same operation with another invocation hash')
+  await expect(unmatched.getByRole('button', { name: 'Show tool activity' })).toHaveCount(0)
+  await expect(cell.locator('[data-sequence="4"], [data-sequence="5"]')).toHaveCount(0)
 })
 
 test('chat preserves the live element only for an exact issued provider occurrence', async ({ page, request }) => {
@@ -157,19 +204,16 @@ test('restores the same reading row and offset after leaving the conversation', 
   await expect(page.getByRole('button', { name: 'Jump to latest ↓' })).toBeVisible()
   const originalOffset = await offset()
   expect(originalOffset).toBeLessThan(-10)
-  await page.getByRole('navigation', { name: 'Views' }).getByRole('link', { name: 'Timeline', exact: true }).click()
-  await expect(page.getByRole('heading', { name: 'Timeline', exact: true })).toBeVisible()
+  await view(page, 'Timeline')
   await control(request, 'config', { chatEntries: [...entries, message(41, 'New activity while looking at Timeline')] })
   await page.goBack()
   await expect(row).toBeInViewport()
   await expect.poll(async () => Math.abs(await offset() - originalOffset)).toBeLessThan(1)
   await expect(page.getByText('New activity while looking at Timeline')).not.toBeInViewport()
 
-  const switcher = page.getByRole('button', { name: /^Worker:/ })
-  const workers = page.getByRole('complementary', { name: 'Workers' })
   async function select(name: string) {
-    if (await switcher.getAttribute('aria-expanded') !== 'true') await switcher.click()
-    await workers.getByRole('link', { name, exact: true }).click()
+    await openWorkers(page)
+    await page.getByRole('complementary', { name: 'Workers' }).getByRole('link', { name, exact: true }).click()
   }
   await select('/root')
   await expect(page.getByRole('heading', { name: '/root', exact: true })).toBeVisible()
@@ -185,7 +229,7 @@ test('a missing saved row lets the reader choose a new position', async ({ page,
   await page.locator('[data-sequence="20"]').scrollIntoViewIfNeeded()
   const latest = page.getByRole('button', { name: 'Jump to latest ↓' })
   await expect(latest).toBeVisible()
-  await page.getByRole('navigation', { name: 'Views' }).getByRole('link', { name: 'Timeline' }).click()
+  await view(page, 'Timeline')
   await control(request, 'config', { chatEntries: entries })
   await page.goBack()
   const missing = page.getByText('Your previous reading position is outside the loaded messages.')

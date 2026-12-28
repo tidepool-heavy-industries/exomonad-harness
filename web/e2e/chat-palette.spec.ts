@@ -15,7 +15,8 @@ for (const palette of ['live-patina', 'solarized']) {
       if (palette === 'solarized') await page.evaluate(() => { document.documentElement.dataset.palette = 'solarized' })
       await chooseWorker(page)
       const input = page.getByRole('textbox', { name: 'Message /root/worker', exact: true })
-      await input.fill('Keep this draft while I review the tool result.')
+      const draft = 'Keep this draft while I review the tool result.\nReview the compiler diagnostic.\nCheck the proposed verification lane.\nThen return to the composer.'
+      await input.fill(draft)
       if (palette === 'live-patina') {
         await expect(page.locator('.composer-send')).toHaveCSS('background-color', 'rgb(68, 214, 192)')
         await expect(page.locator('.composer-send')).toHaveCSS('color', 'rgb(0, 31, 34)')
@@ -29,10 +30,9 @@ for (const palette of ['live-patina', 'solarized']) {
         expect(after - before).toBeGreaterThan(80)
         await info.attach('reading-space', { body: JSON.stringify({ before, after, gained: after - before }), contentType: 'application/json' })
       }
-      await page.getByLabel('Tool activity group', { exact: true }).locator(':scope > summary').click()
       await page.locator('[data-sequence="2"]').evaluate(element => element.scrollIntoView({ block: 'start' }))
       const tool = page.getByRole('region', { name: 'haskell tool call' })
-      await expect(tool.locator('.tool-result-excerpt')).toContainText('Compilation failed')
+      await expect(tool.getByLabel('Result 3', { exact: true })).toContainText('Compilation failed')
       const typography = await tool.locator('.tool-source pre').first().evaluate(async element => {
         await document.fonts.ready
         const style = getComputedStyle(element)
@@ -45,11 +45,11 @@ for (const palette of ['live-patina', 'solarized']) {
       expect(typography.narrow).toBeCloseTo(typography.wide, 1)
       await info.attach('code-typography', { body: JSON.stringify(typography), contentType: 'application/json' })
       await captureViewport(page, info, 'tool-summary')
-      await tool.getByText('Tool evidence', { exact: true }).click()
+      await tool.getByText('Cell details', { exact: true }).click()
       await expect(tool.getByText('Execution log', { exact: true })).toBeVisible()
       await tool.getByRole('button', { name: 'Show raw result item', exact: true }).click()
       await expect(tool.getByLabel('Raw result item', { exact: true })).toContainText('runCheck')
-      await tool.getByText('Tool evidence', { exact: true }).click()
+      await tool.getByText('Cell details', { exact: true }).click()
       await page.getByRole('button', { name: 'Jump to form', exact: true }).click()
       await expect(page.getByRole('textbox', { name: 'Project name', exact: true })).toBeFocused()
       await audit(page, info, 'pending-form')
@@ -115,7 +115,7 @@ for (const palette of ['live-patina', 'solarized']) {
       await expect(page.getByText('Disconnected · draft kept; reconnect to send.')).toBeVisible()
       await captureViewport(page, info, 'disconnected')
       if (width < 700) await page.getByRole('button', { name: /^Resume draft/ }).click()
-      await expect(input).toHaveValue('Keep this draft while I review the tool result.')
+      await expect(input).toHaveValue(draft)
       if (width < 700) await expect(input).toBeFocused()
       await expect(page.getByRole('button', { name: 'Send input', exact: true })).toBeDisabled()
       await expect(page.locator('.composer-send')).toHaveCSS('opacity', '0.6')

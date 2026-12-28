@@ -67,22 +67,27 @@ test('host retry progress keeps the draft and uncertain tool outcomes cannot off
   expect((await observations(request)).commands).toHaveLength(0)
 })
 
-test('interrupted partial tool arguments remain visible without becoming a completed call', async ({ page, request }) => {
-  const snapshot = interrupted()
-  const text = '{"code":"unfinished λ'
-  await openFixture(page, request, { snapshot: { ...snapshot, requests: snapshot.requests.map(item => item.id === block.request ? { ...item, state: 'failed' } : item), liveOutput: [{
-    origin: modelOrigin, requestId: block.request, itemId: 'partial', channel: 'tool_arguments', index: '0', text, version: '1', streaming: false, overflow: false, committedHash: null,
-  }] }, chatEntries: [] })
-  await chooseWorker(page)
-  await page.getByLabel('Tool activity group', { exact: true }).locator(':scope > summary').click()
-  const preview = page.getByRole('region', { name: 'Tool call tool call' })
-  await expect(preview.getByLabel('Arguments', { exact: true })).toHaveText(text)
-  await expect(preview.getByText('Interrupted input preview')).toBeVisible()
-  await preview.getByText('Tool evidence', { exact: true }).click()
-  await expect(preview.getByText('Tool input preview; execution has not been established.')).toBeVisible()
-  await expect(preview.getByRole('heading', { name: 'Result', exact: true })).toHaveCount(0)
-  expect((await observations(request)).commands).toHaveLength(0)
-})
+for (const toolName of [undefined, 'haskell_sync']) {
+  test(`interrupted partial ${toolName ? 'Haskell' : 'unnamed tool'} arguments remain readable without becoming a completed call`, async ({ page, request }) => {
+    const snapshot = interrupted()
+    const text = '{"code":"unfinished λ'
+    await openFixture(page, request, { snapshot: { ...snapshot, requests: snapshot.requests.map(item => item.id === block.request ? { ...item, state: 'failed' } : item), liveOutput: [{
+      origin: modelOrigin, requestId: block.request, itemId: 'partial', channel: 'tool_arguments', index: '0', text, version: '1', streaming: false, overflow: false, committedHash: null,
+      ...(toolName ? { toolName } : {}),
+    }] }, chatEntries: [] })
+    await chooseWorker(page)
+    const group = page.getByLabel('Tool activity group', { exact: true })
+    if (toolName) await expect(group).toHaveCount(0)
+    else await group.locator(':scope > summary').click()
+    const preview = page.getByRole('region', { name: `${toolName ?? 'Tool call'} tool call`, exact: true })
+    await expect(preview.getByLabel('Arguments', { exact: true })).toHaveText(text)
+    await expect(preview.getByText('Interrupted input preview')).toBeVisible()
+    await preview.getByText(toolName ? 'Cell details' : 'Tool evidence', { exact: true }).click()
+    await expect(preview.getByText('Tool input preview; execution has not been established.')).toBeVisible()
+    await expect(preview.getByRole('heading', { name: /^(Result|Output)$/ })).toHaveCount(0)
+    expect((await observations(request)).commands).toHaveLength(0)
+  })
+}
 
 test('Retry after reload resends the exact unresolved operation rather than creating a new decision', async ({ page, request }) => {
   await openFixture(page, request, { snapshot: interrupted(), chatEntries: entries, receipt: 'none' })

@@ -18,9 +18,8 @@ for (const width of [1280, 390]) {
     }
     const calls = page.getByRole('region', { name: 'haskell tool call', exact: true })
     await delta('custom', 'tool_input', source.slice(0, 30), 'haskell')
-    const toolGroup = page.getByLabel('Tool activity group', { exact: true })
-    await expect(toolGroup).not.toHaveAttribute('open')
-    await toolGroup.locator('summary').first().click()
+    await expect(calls.getByRole('heading', { name: 'Haskell', exact: true })).toBeVisible()
+    await expect(page.getByLabel('Tool activity group', { exact: true })).toHaveCount(0)
     await expect(calls.locator('code.language-haskell')).toHaveText(source.slice(0, 30), { useInnerText: false })
     await delta('custom', 'tool_input', source.slice(30), 'haskell')
     await expect.poll(() => calls.locator('code').textContent()).toBe(source)
@@ -53,12 +52,15 @@ for (const width of [1280, 390]) {
     const completed = source + ' -}\nobserve prompt\n'
     await delta('custom', 'tool_input', ' -}\nobserve prompt\n', 'haskell')
     await expect.poll(() => calls.locator('code').textContent()).toBe(completed)
+    const previewRow = await calls.locator('xpath=ancestor::*[@data-timeline-key][1]').elementHandle()
+    expect(previewRow).not.toBeNull()
     await control(request, 'config', { chatEntries: [message('1', '```haskell\n' + completed + '```', 'fence'), {
       kind: 'message', sequence: '2', requestId: 'request-worker-1', position: '2', hash: 'a'.repeat(64), providerItemId: 'custom', inputOperation: null,
       tool: { ...tool, operation: { ...tool.operation, request: 'request-worker-1', call: 'custom' }, invocation: { ...tool.invocation, request: 'request-worker-1', position: '2' } },
       item: { type: 'custom_tool_call', id: 'custom', name: 'haskell', call_id: 'custom', input: completed },
     }] })
     await expect(page.locator('[data-sequence="2"]')).toBeVisible()
+    expect(await previewRow!.evaluate(element => element === document.querySelector('[data-sequence="2"]'))).toBe(true)
     const retained = page.locator('[data-sequence="2"] code.language-haskell')
     expect(await retained.textContent()).toBe(completed)
     await expect(retained.locator('.token.string')).toBeAttached()
