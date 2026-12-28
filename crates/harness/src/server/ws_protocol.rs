@@ -269,6 +269,7 @@ mod tests {
     #[test]
     fn model_actor_projection_roundtrips_optional_exact_head() {
         let mut actor = HostActorProjection {
+            display_label: None,
             terminal: None,
             workbench: None,
             form_waits: None,
@@ -287,12 +288,14 @@ mod tests {
             inference: None,
         };
         let old_wire = serde_json::to_value(&actor).unwrap();
+        assert!(old_wire.get("displayLabel").is_none());
         assert!(old_wire.get("modelHeadRequest").is_none());
         assert!(old_wire.get("terminal").is_none());
         assert_eq!(
             serde_json::from_value::<HostActorProjection>(old_wire).unwrap(),
             actor
         );
+        actor.display_label = Some("Cartographer".into());
         for kind in [
             HostActorExitKind::Completed,
             HostActorExitKind::Failed,
@@ -333,6 +336,7 @@ mod tests {
             incarnation: "first".into(),
         };
         let child = HostActorProjection {
+            display_label: None,
             terminal: None,
             workbench: None,
             form_waits: None,

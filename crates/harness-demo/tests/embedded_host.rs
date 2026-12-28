@@ -1023,6 +1023,7 @@ async fn embedded_browser_login_input_history_and_reconnect_use_external_owner()
     control.set_snapshot(Snapshot {
         actors: vec![
             HostActorProjection {
+                display_label: None,
                 terminal: None,
                 workbench: None,
                 form_waits: None,
@@ -1037,6 +1038,7 @@ async fn embedded_browser_login_input_history_and_reconnect_use_external_owner()
                 inference: None,
             },
             HostActorProjection {
+                display_label: None,
                 terminal: None,
                 workbench: None,
                 form_waits: None,

@@ -12,6 +12,7 @@ export type HarnessViewModel = {
   actors?: Array<{
     id: string;
     name: string;
+    displayLabel?: string;
     run: string;
     incarnation: string;
     outputOrigin?: import('./actor-output').ActorOutputOrigin;

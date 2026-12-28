@@ -97,6 +97,7 @@ export function createViewProjector(): (state: NormalizedState) => HarnessViewMo
         const id = actorIdentityKey(actor.identity)
         return reuse(actorsCache, next, id, actor, '', () => ({
           id, name: actor.identity.actor, run: actor.identity.run, incarnation: actor.identity.incarnation,
+          displayLabel: actor.displayLabel ?? undefined,
           outputOrigin: actor.outputOrigin ?? undefined,
           parentIdentity: actor.parent,
           parent: actor.parent ? `${actor.parent.actor} · incarnation ${actor.parent.incarnation} · run ${actor.parent.run}` : undefined,

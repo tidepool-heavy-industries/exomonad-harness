@@ -267,6 +267,9 @@ pub enum HostActorExitKind {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct HostActorProjection {
+    /// Optional human-facing name. Selection and command routing always use identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_label: Option<String>,
     pub identity: HostActorIdentity,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_origin: Option<ActorOutputOrigin>,
@@ -774,6 +777,7 @@ pub fn wire_samples() -> serde_json::Value {
         incarnation: "incarnation".into(),
     };
     let actor = HostActorProjection {
+        display_label: None,
         terminal: None,
         workbench: Some(HostWorkbenchObservation::AwaitingEffect {
             input_unit_index: 9_007_199_254_740_993u64.into(),

@@ -263,7 +263,7 @@ describe('indexed retained projection', () => {
   it('preserves authoritative null/unrelated parents, source links, exact identity and null output', () => {
     const parent = { run: 'Opaque/Run', actor: 'same-label', incarnation: 'OLD' }
     const state = normalizeSnapshot({ seq: '1', actors: [{
-      identity: { ...parent, incarnation: 'NEW' }, parent, kind: 'workflow', lifecycle: 'waiting', modelConversation: null,
+      identity: { ...parent, incarnation: 'NEW' }, displayLabel: 'Cartographer', parent, kind: 'workflow', lifecycle: 'waiting', modelConversation: null,
     }], conversations: [
       { parentId: null, forkSourceRequestId: null, id: 'root', path: '/root', state: 'idle' },
       { id: 'child', path: '/unrelated', parentId: 'root', state: 'idle', forkSourceRequestId: 'source' },
@@ -271,6 +271,7 @@ describe('indexed retained projection', () => {
     ], requests: [{ failure: null, id: 'same', conversationId: 'root', parentId: 'source', state: 'completed', createdAtMs: '3000', endedAtMs: '4000' }],
     jobs: [{ id: 'same', conversationId: 'root', requestId: 'same', state: 'settled', startedAtMs: '1000', endedAtMs: '3000', output: null }], envelopes: [] })
     const data = toViewModel(state)
+    expect(data.actors?.[0]).toMatchObject({ displayLabel: 'Cartographer', name: parent.actor, incarnation: 'NEW' })
     expect(data.actors?.[0]?.parentIdentity).toBe(parent)
     expect(data.nodes.find((node) => node.id === 'child')).toMatchObject({ parentId: 'root', forkSourceRequestId: 'source' })
     expect(data.nodes.find((node) => node.id === 'other-root')?.parentId).toBeNull()
