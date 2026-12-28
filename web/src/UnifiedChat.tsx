@@ -5,7 +5,7 @@ import { originKey, type LiveOutput, type OutputOrigin } from './live-output'
 import { projectTimeline, reuseTimelineRow, type TimelineRow } from './chat-timeline'
 import type { UnifiedEntry } from './conversation-client'
 import { indexToolJobs, toolJobs, type ExchangeObservation, type ToolJobObservation } from './ToolActivity'
-import { PresentationMemory } from './presentation-state'
+import { PresentationDetails, PresentationMemory } from './presentation-state'
 import { TimelineContent, UnifiedOutput } from './ConversationContent'
 import { useConversationHistory } from './useConversationHistory'
 import { useConversationViewport } from './useConversationViewport'
@@ -135,7 +135,10 @@ function UnifiedChatView({ viewportRef, contentRef, viewportKey, origin, request
     {!modelOrigin && liveOutput.length > 0 && <p role="status">Live output is unavailable for this actor.</p>}
     {issue && <div role="alert"><p>{issue}</p><button type="button" disabled={!ready} onClick={refresh}>Retry conversation</button></div>}
     {older !== null && <button type="button" className="load-older" disabled={!ready || loadingOlder} onClick={() => void loadOlder()}>{loadingOlder ? 'Loading older messages…' : 'Load older messages'}</button>}
-    {page?.legacyHistory && older === null && <details><summary>Legacy message history</summary><p className="meta">Older messages use retained request order. Their order relative to displays and forms is unavailable before sequence {page.cutoverSequence}.</p>{legacy}</details>}
+    {page?.legacyHistory && older === null && <PresentationDetails memoryKey="legacy-history" summary="Legacy message history" lazy>
+      <p className="meta">Older messages use retained request order. Their order relative to displays and forms is unavailable before sequence {page.cutoverSequence}.</p>
+      {legacy}
+    </PresentationDetails>}
     {failedRequests.map(item => <div className="error" role="alert" key={item.id}><strong>Response interrupted</strong><details><summary>Response details</summary><p>{item.detail ?? 'The model request failed.'}</p>{item.id}</details></div>)}
     <div className="unified-entries" role="list" aria-label="Conversation entries">{groupElements}</div>
     {(windowed || viewport.positionUnavailable) && <div className="history-controls">

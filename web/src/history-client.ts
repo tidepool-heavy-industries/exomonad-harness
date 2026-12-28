@@ -64,9 +64,11 @@ async function boundedJson(response: Response, signal: AbortSignal): Promise<unk
   }
 }
 
-async function requestPage(requestId: string, offset: string, signal: AbortSignal): Promise<HistoryPage> {
+async function requestPage(requestId: string, offset: string, signal: AbortSignal, legacy: boolean): Promise<HistoryPage> {
   signal.throwIfAborted()
-  const response = await fetch(`/api/history/${encodeURIComponent(requestId)}?offset=${offset}&limit=${HISTORY_PAGE_SIZE}`, {
+  const query = new URLSearchParams({ offset, limit: String(HISTORY_PAGE_SIZE) })
+  if (legacy) query.set('legacy', 'true')
+  const response = await fetch(`/api/history/${encodeURIComponent(requestId)}?${query}`, {
     credentials: 'same-origin', cache: 'no-store', signal,
   })
   signal.throwIfAborted()
@@ -82,8 +84,8 @@ async function requestPage(requestId: string, offset: string, signal: AbortSigna
 }
 
 /** One deadline covers response headers and body; parent cancellation stays silent. */
-export async function readHistoryPage(requestId: string, offset: string, signal: AbortSignal): Promise<HistoryPage> {
+export async function readHistoryPage(requestId: string, offset: string, signal: AbortSignal, legacy = false): Promise<HistoryPage> {
   if (!unsignedDecimal(offset)) invalid()
   return readWithDeadline(signal, () => new HistoryReadError('Request history timed out. Retry this page.'),
-    readSignal => requestPage(requestId, offset, readSignal))
+    readSignal => requestPage(requestId, offset, readSignal, legacy))
 }

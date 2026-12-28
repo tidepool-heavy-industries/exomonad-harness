@@ -265,7 +265,7 @@ export default function WorkerChat({ data, route, transportPhase, issue, onAuthE
   const ready = transportPhase === 'ready'
   const historyKey = JSON.stringify([context, conversationId])
   const history = resolved.actor?.kind === 'workflow' ? undefined : (conversationId || exactHead) && head
-    ? <ChatHistory key={historyKey} cacheKey={historyKey} requestId={head.id}
+    ? <ChatHistory key={historyKey} cacheKey={historyKey} requestId={head.id} legacy={!!outputOrigin}
         requests={requests} historyRevisions={historyRevisions} active={active} refreshKey={refreshKey}
         liveOutput={outputOrigin ? undefined : liveOutput} ready={ready} onAuthExpired={onAuthExpired} />
     : <p className="conversation-empty">{ambiguousConversation ? 'No exact history head is available for this actor.'

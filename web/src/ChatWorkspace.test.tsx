@@ -3,6 +3,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import App from './App'
 import { clearDrafts } from './drafts'
 import { clearWorkerChatRetention } from './WorkerChat'
+import { readHistoryPage, type HistoryPage } from './history-client'
 import type { BrowserCommandRecord } from './pending-commands'
 import type { HarnessViewModel } from './view-model'
 import type { ChatPage, ChatEntry } from './generated/chat'
@@ -57,6 +58,61 @@ it('retires included pending bubbles independently of the loaded history window,
   expect(document.querySelector('.composer-delivery')).toBeNull()
   fireEvent.click(screen.getByText('Host operations', { selector: 'summary' }))
   expect(screen.getByRole('region', { name: 'Retained browser operations' })).toHaveTextContent('Input included · request head')
+})
+
+it('requests filtered legacy messages only inside the disclosure and preserves distinct equal-text messages', async () => {
+  const reference = { target, operationId, envelopeId: envelope }
+  const published = entry('20', reference)
+  const historyItem = (position: string, content: string, hash: string) => ({
+    position, hash, byteLen: '100', item: { type: 'message', role: 'user', content },
+  })
+  let failContinuation = true
+  const readHistory = vi.fn(async (requestId: string, offset: string | null, legacy: string | null): Promise<Response> => {
+    const page: HistoryPage = { requestId, parentId: null, branch: target.actor, items: [], nextOffset: null, oversizedItem: null }
+    if (legacy !== 'true') {
+      page.items = [historyItem('0', 'Retained context note', 'b'.repeat(64)), historyItem('20', 'Equal text', published.hash)]
+    } else if (requestId === 'head') {
+      page.parentId = 'startup'
+    } else if (offset === '0') {
+      page.items = [historyItem('4', 'Equal text', published.hash)]
+      page.nextOffset = '11'
+    } else {
+      if (failContinuation) return new Response(null, { status: 503 })
+      page.items = [historyItem('11', 'Another legacy message', 'c'.repeat(64))]
+    }
+    return Response.json(page)
+  })
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+    const url = new URL(String(input), 'http://localhost')
+    if (url.pathname === '/api/chat') return Response.json({
+      origin, cutoverSequence: '10', legacyHistory: true, nextAfter: null, previousBefore: null, entries: [published],
+    } satisfies ChatPage)
+    return readHistory(url.pathname.split('/').at(-1)!, url.searchParams.get('offset'), url.searchParams.get('legacy'))
+  }))
+  render(<App data={data} />)
+  const summary = await screen.findByText('Legacy message history', { selector: 'summary' })
+  expect(screen.getAllByText('Equal text', { exact: true })).toHaveLength(1)
+  expect(readHistory).not.toHaveBeenCalled()
+  const disclosure = summary.closest('details')!
+  disclosure.open = true
+  fireEvent(disclosure, new Event('toggle'))
+  await waitFor(() => expect(screen.getAllByText('Equal text', { exact: true })).toHaveLength(2))
+  expect(readHistory.mock.calls).toEqual([['head', '0', 'true'], ['startup', '0', 'true']])
+  expect(screen.queryByText('Retained context note')).toBeNull()
+
+  fireEvent.click(screen.getByRole('button', { name: 'More items in this exchange' }))
+  expect(await screen.findByRole('alert')).toHaveTextContent('Request history is unavailable.')
+  expect(readHistory).toHaveBeenLastCalledWith('startup', '11', 'true')
+  expect(screen.getAllByText('Equal text', { exact: true })).toHaveLength(2)
+  failContinuation = false
+  fireEvent.click(screen.getByRole('button', { name: 'Retry messages' }))
+  expect(await screen.findByText('Another legacy message')).toBeVisible()
+  expect(readHistory).toHaveBeenLastCalledWith('startup', '11', 'true')
+  expect(screen.getAllByText('Equal text', { exact: true })).toHaveLength(1)
+
+  const audit = await readHistoryPage('head', '0', new AbortController().signal)
+  expect(readHistory).toHaveBeenLastCalledWith('head', '0', null)
+  expect(audit.items[0]?.item).toEqual({ type: 'message', role: 'user', content: 'Retained context note' })
 })
 
 it('keeps legacy inclusion unconfirmed until fresh authoritative status arrives', async () => {

@@ -45,11 +45,20 @@ function FailedExchange({ request }: { request: RequestStatus }) {
   </div>
 }
 
-/** The store retains request-local items; only its parent edges establish lineage. */
-export default function ChatHistory({ requestId, requests, refreshKey, ready, onAuthExpired, cacheKey, liveOutput = [], historyRevisions = [], active = true }: {
-  liveOutput?: readonly LiveOutput[]; historyRevisions?: readonly HistoryRevision[]; active?: boolean;
+interface ChatHistoryProps {
+  liveOutput?: readonly LiveOutput[]; historyRevisions?: readonly HistoryRevision[]; active?: boolean; legacy?: boolean
   requestId: string; requests: ReadonlyMap<string, RequestStatus>; refreshKey: string; ready: boolean; onAuthExpired?: () => void; cacheKey?: string
-}) {
+}
+
+export default function ChatHistory({ cacheKey, legacy = false, ...props }: ChatHistoryProps) {
+  const scope = legacy ? 'legacy' : 'request'
+  // Browsing offsets and retained pages belong to the same server projection.
+  const retentionKey = cacheKey ? JSON.stringify([scope, cacheKey]) : undefined
+  return <RequestHistory key={retentionKey ?? scope} {...props} legacy={legacy} cacheKey={retentionKey} />
+}
+
+/** The store retains request-local items; only its parent edges establish lineage. */
+function RequestHistory({ requestId, requests, refreshKey, ready, onAuthExpired, cacheKey, liveOutput = [], historyRevisions = [], active = true, legacy = false }: ChatHistoryProps) {
   const initial = useRef(cacheKey ? retainedSlices.get(cacheKey) : undefined)
   const [browsing, setBrowsing] = useState<Cursor | undefined>(initial.current?.browsing)
   const [backStack, setBackStack] = useState<Cursor[]>(initial.current?.backStack ?? [])
@@ -92,7 +101,9 @@ export default function ChatHistory({ requestId, requests, refreshKey, ready, on
       while (next && loaded.length < MAX_REQUESTS) {
         if (visited.has(next.requestId)) throw new Error('Retained history has a cyclic parent link.')
         visited.add(next.requestId)
-        const page = await readHistoryPage(next.requestId, next.offset, controller.signal)
+        const page: HistoryPage = await (legacy
+          ? readHistoryPage(next.requestId, next.offset, controller.signal, true)
+          : readHistoryPage(next.requestId, next.offset, controller.signal))
         if (controller.signal.aborted) return
         const pageBytes = page.items.reduce((total, entry) => total + BigInt(entry.byteLen), 0n)
         if (loaded.length && (bytes + pageBytes > BigInt(MAX_HISTORY_BYTES) || count + page.items.length > MAX_ITEMS)) break
@@ -113,7 +124,7 @@ export default function ChatHistory({ requestId, requests, refreshKey, ready, on
       if (cause instanceof HistoryReadError && cause.kind === 'authentication') auth.current?.()
     }).finally(() => { if (!controller.signal.aborted) setLoading(false) })
     return () => controller.abort()
-  }, [cursor.requestId, cursor.offset, refreshKey, ready, attempt])
+  }, [cursor.requestId, cursor.offset, refreshKey, ready, attempt, legacy])
   const loadedHashes = new Map(pages.map(({page}) => [page.requestId, new Set(page.items.map(item => item.hash))]))
   const output = browsing ? [] : visibleOutput(liveOutput.filter(item => item.requestId === requestId || loadedHashes.has(item.requestId)), loadedHashes)
   const oldest = pages[0]
@@ -129,6 +140,7 @@ export default function ChatHistory({ requestId, requests, refreshKey, ready, on
   useEffect(() => {
     if (cacheKey) retainSlice(cacheKey, { browsing, backStack, pages, failures: new Map(retainedFailures.current) })
   }, [cacheKey, browsing, backStack, pages, requests])
+  const visiblePages = legacy ? pages.filter(({ page }) => page.items.length > 0 || retainedFailures.current.has(page.requestId)) : pages
   const cursorFailure = !pages.some(({ page }) => page.requestId === cursor.requestId) ? retainedFailures.current.get(cursor.requestId) : undefined
   function go(next?: Cursor) {
     if (next) setBackStack(stack => [...stack, cursor].slice(-MAX_CURSOR_HISTORY))
@@ -157,7 +169,7 @@ export default function ChatHistory({ requestId, requests, refreshKey, ready, on
     {loading && <p role="status">Loading conversation messages…</p>}
     {cursorFailure && <FailedExchange request={cursorFailure} />}
     <div role="group" aria-label="Retained conversation items">
-      {pages.map(({ page, cursor: source }) => <div className="chat-exchange" key={`${page.requestId}:${source.offset}`}>
+      {visiblePages.map(({ page, cursor: source }) => <div className="chat-exchange" key={`${page.requestId}:${source.offset}`}>
         <details className="meta"><summary>Exchange details</summary>Exchange {page.requestId}{source.offset !== '0' ? ` · offset ${source.offset}` : ''}</details>
         <div role="list" aria-label={`Messages in exchange ${page.requestId}`}>{page.items.map(entry => <HistoryItem key={`${page.requestId}:${entry.position}:${entry.hash}`} entry={entry} />)}</div>
         {retainedFailures.current.has(page.requestId) && <FailedExchange request={retainedFailures.current.get(page.requestId)!} />}

@@ -56,6 +56,34 @@ describe('bounded retained Chat slices', () => {
     await waitFor(() => expect(readHistoryPage).toHaveBeenCalledTimes(4))
     expect(readHistoryPage).toHaveBeenLastCalledWith('one', '1', expect.any(AbortSignal))
   })
+  it('scopes retained pages and browsing cursors to filtered or ordinary history', async () => {
+    vi.mocked(readHistoryPage).mockImplementation(async (id, offset, _signal, legacy) => ({ ...page(legacy ? 'legacy' : id, offset), requestId: id }))
+    const history = (legacy: boolean, ready = true) => <ChatHistory
+      cacheKey="exact-worker" requestId="request" requests={new Map()} refreshKey="stable" ready={ready} legacy={legacy} />
+    const mounted = render(history(false))
+    await screen.findByText('request slice 0')
+    fireEvent.click(screen.getByRole('button', { name: 'More items in this exchange' }))
+    await screen.findByText('request slice 1')
+
+    mounted.rerender(history(true, false))
+    expect(screen.queryByText('request slice 1')).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Latest messages' })).toBeNull()
+    mounted.rerender(history(true))
+    await screen.findByText('legacy slice 0')
+    expect(readHistoryPage).toHaveBeenLastCalledWith('request', '0', expect.any(AbortSignal), true)
+    fireEvent.click(screen.getByRole('button', { name: 'More items in this exchange' }))
+    await screen.findByText('legacy slice 1')
+
+    mounted.rerender(history(false, false))
+    expect(screen.getByText('request slice 1')).toBeVisible()
+    expect(screen.queryByText('legacy slice 1')).toBeNull()
+    mounted.rerender(history(true, false))
+    expect(screen.getByText('legacy slice 1')).toBeVisible()
+    expect(screen.queryByText('request slice 1')).toBeNull()
+    mounted.rerender(history(true))
+    await waitFor(() => expect(readHistoryPage).toHaveBeenLastCalledWith('request', '1', expect.any(AbortSignal), true))
+  })
+
   it('keeps the readable slice on a failed cursor read and retries that requested cursor', async () => {
     let fail = true
     vi.mocked(readHistoryPage).mockImplementation(async (id, offset) => {
