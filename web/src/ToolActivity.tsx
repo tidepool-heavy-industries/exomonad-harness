@@ -1,4 +1,4 @@
-import { useMemo } from 'react'
+import { useMemo, type ReactNode } from 'react'
 import './ToolActivity.css'
 import { usePresentationChoice } from './presentation-state'
 import HistoryItem, { readable, haskellSource, ordinaryItem } from './HistoryItem'
@@ -58,38 +58,46 @@ export default function ToolActivity({ row, streamingActive, exchange, jobs = no
   const jobStates = [...new Set(jobs.filter(job => visibleJobState(job.state)).map(job => job.state))]
   const notices = [...jobStates.map(state => `Job ${state.replaceAll('_', ' ')}`), ...(status ? [status] : [])]
   const issue = interrupted || jobStates.some(state => state === 'failed' || state === 'interrupted' || state === 'cancellation_unconfirmed')
+  const details = <PresentationDetails memoryKey="execution" className="execution-log" summary={notebook ? 'Cell details' : 'Tool evidence'} lazy>
+    <ToolExecutionEvidence entry={entry} results={results} jobs={jobs} exchange={exchange} />
+  </PresentationDetails>
+  const title = <header className="tool-heading">
+    <h3>{notebook ? 'Haskell' : name}</h3>
+    {notices.length > 0 && <span className={issue ? 'tool-status tool-status-issue' : 'tool-status'}>{notices.join(' · ')}</span>}
+    {notebook && details}
+  </header>
+  const hasSource = row.kind === 'live' ? row.live.length > 0 : Boolean(view?.texts.length)
+  const heading = notebook && hasSource ? title : undefined
   return <section className={notebook ? 'tool-activity notebook-cell' : 'tool-activity'} aria-label={`${name} tool call`}>
-    <header className="tool-heading">
-      <h3>{notebook ? 'Haskell' : name}</h3>
-      {notices.length > 0 && <span className={issue ? 'tool-status tool-status-issue' : 'tool-status'}>{notices.join(' · ')}</span>}
-    </header>
+    {heading === undefined && title}
     <div className="tool-source" translate="no">{row.kind === 'live'
-      ? row.live.map((item, index) => <LiveToolContent key={index} item={item} streamingActive={streamingActive} index={index} notebook={notebook} />)
+      ? row.live.map((item, index) => <LiveToolContent key={index} item={item} streamingActive={streamingActive} index={index}
+        notebook={notebook} heading={index === 0 ? heading : undefined} />)
       : view?.texts.map((part, index) => <MessageContent key={index} text={part.text} copyText={part.copyText} language={part.language}
-        label={part.label} memoryKey={`part:${index}`} bounded showLanguage={!notebook} />)}</div>
+        label={part.label} memoryKey={`part:${index}`} bounded showLanguage={!notebook} heading={index === 0 ? heading : undefined} />)}</div>
     {entry && !view && <HistoryItem listItem={false} diagnostics={false} entry={{ position: entry.position, hash: entry.hash, item: entry.item }} />}
     {row.kind === 'live' && row.live.some(item => item.overflow) && <p className="tool-preview-notice">Partial input preview</p>}
     {results.length > 0 && <div className="tool-results">
-      <h4>{notebook ? 'Output' : 'Result'}</h4>
-      {results.map(result => <ToolOutput key={result.key} result={result} notebook={notebook} />)}
+      {!notebook && <h4>Result</h4>}
+      {results.map((result, index) => <ToolOutput key={result.key} result={result} notebook={notebook} first={index === 0} />)}
     </div>}
-    <PresentationDetails memoryKey="execution" className="execution-log" summary={notebook ? 'Cell details' : 'Tool evidence'} lazy>
-      <ToolExecutionEvidence entry={entry} results={results} jobs={jobs} exchange={exchange} />
-    </PresentationDetails>
+    {!notebook && details}
   </section>
 }
 
-function ToolOutput({ result, notebook }: { result: ToolResultRow; notebook: boolean }) {
+function ToolOutput({ result, notebook, first }: { result: ToolResultRow; notebook: boolean; first: boolean }) {
   const entry = result.entry
   const view = readable(ordinaryItem(entry))
   const parts = view?.texts.filter(part => part.text !== '')
+  const heading = notebook && first ? <h4>Output</h4> : undefined
   return <div className="tool-result" data-timeline-key={notebook ? result.key : undefined}
     data-sequence={notebook ? entry.sequence : undefined} tabIndex={notebook ? -1 : undefined}>
     <PresentationMemory namespace={`result:${entry.sequence}`}>
-      {!view ? <HistoryItem listItem={false} diagnostics={false} entry={entry} />
-        : !parts?.length ? <p className="tool-status">No text output</p>
+      {!view ? <>{heading}<HistoryItem listItem={false} diagnostics={false} entry={entry} /></>
+        : !parts?.length ? <>{heading}<p className="tool-status">No text output</p></>
         : parts.map((part, index) => <MessageContent key={index} text={part.text} copyText={part.copyText}
-          label={`Result ${entry.sequence}`} memoryKey={`result:${index}`} bounded />)}
+          label={`Result ${entry.sequence}`} memoryKey={`result:${index}`} bounded
+          heading={notebook ? index === 0 && heading ? heading : null : undefined} />)}
     </PresentationMemory>
   </div>
 }
@@ -118,14 +126,16 @@ function ToolExecutionEvidence({ entry, results, jobs, exchange }: {
   </>
 }
 
-function LiveToolContent({ item, streamingActive, index, notebook }: { item: LiveOutput; streamingActive: boolean; index: number; notebook: boolean }) {
+function LiveToolContent({ item, streamingActive, index, notebook, heading }: {
+  item: LiveOutput; streamingActive: boolean; index: number; notebook: boolean; heading?: ReactNode
+}) {
   const preview = useStreamingText(item.text, item.streaming && streamingActive)
   const source = useMemo(() => haskellSource(item.toolName, item.channel === 'tool_input' ? 'custom_tool_call' : 'function_call', preview),
   [preview, item.toolName, item.channel])
   // Unidentified/incomplete JSON stays literal; only the ordinary parser extracts source.
   const copy = item.channel === 'tool_input' || source === undefined || preview !== item.text ? item.text : source
   return <MessageContent text={source ?? preview} copyText={copy} language={source !== undefined ? 'haskell' : undefined}
-    label={source !== undefined || item.channel === 'tool_input' ? 'Input' : 'Arguments'} memoryKey={`part:${index}`} bounded showLanguage={!notebook} />
+    label={source !== undefined || item.channel === 'tool_input' ? 'Input' : 'Arguments'} memoryKey={`part:${index}`} bounded showLanguage={!notebook} heading={heading} />
 }
 
 function ToolEvidence({ entry, label }: { entry: MessageEntry; label: 'Tool' | 'Result' }) {

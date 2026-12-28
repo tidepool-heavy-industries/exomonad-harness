@@ -1,4 +1,4 @@
-import { expect, it } from 'vitest'
+import { expect, it, vi } from 'vitest'
 import { fireEvent, render, screen } from '@testing-library/react'
 import ToolActivity from './ToolActivity'
 import { PresentationMemory } from './presentation-state'
@@ -29,6 +29,41 @@ it('shows notebook input and output alongside a private evidence disclosure', as
   expect(await screen.findByText(/Sequence 2/)).toBeVisible()
   fireEvent.click(await screen.findByRole('button', { name: 'Show raw result item' }))
   expect(JSON.parse(screen.getByLabelText('Raw result item').textContent!)).toEqual(result.item)
+})
+
+it('copies the complete source and output from the cell headings even when their previews are folded', async () => {
+  const source = '  display "λ"\n'.repeat(25) + '  -- final line 🐈 '
+  const value = 'Output line\n'.repeat(40) + 'Exact trailing space '
+  const entry = { kind: 'message' as const, sequence: '1', requestId: 'req', position: '0', hash: 'a'.repeat(64), providerItemId: null, inputOperation: null, tool: null,
+    item: { type: 'custom_tool_call', name: 'haskell', call_id: 'c', input: source } }
+  const result = { ...entry, sequence: '2', item: { type: 'custom_tool_call_output', call_id: 'c', output: value } }
+  const clipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard')
+  const writeText = vi.fn().mockResolvedValue(undefined)
+  const visible = vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(180)
+  const full = vi.spyOn(HTMLElement.prototype, 'scrollHeight', 'get').mockReturnValue(860)
+  Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } })
+  try {
+    render(<ToolActivity row={{ kind: 'activity', key: 'cell', entry, results: [{ kind: 'result', key: 'output', entry: result }] }} streamingActive={false} />)
+    const copySource = screen.getByRole('button', { name: 'Copy Input' })
+    const copyOutput = screen.getByRole('button', { name: 'Copy Result 2' })
+    expect(copySource.closest('.message-code-bar')).toContainElement(screen.getByRole('heading', { name: 'Haskell' }))
+    expect(copyOutput.closest('.message-content-bar')).toContainElement(screen.getByRole('heading', { name: 'Output' }))
+    expect(copySource).toHaveAttribute('title', 'Copy Input')
+    expect(copyOutput).toHaveAttribute('title', 'Copy Result 2')
+    expect(screen.getByLabelText('Input')).toHaveClass('message-content-body')
+    expect(screen.getByLabelText('Input').textContent).toBe(source)
+    expect(screen.getByRole('button', { name: 'Expand Input' })).toHaveAttribute('aria-expanded', 'false')
+    expect(screen.getByRole('button', { name: 'Expand Result 2' })).toHaveAttribute('aria-expanded', 'false')
+    fireEvent.click(copySource)
+    fireEvent.click(copyOutput)
+    await screen.findAllByText('Copied to clipboard.')
+    expect(writeText.mock.calls).toEqual([[source], [value]])
+  } finally {
+    visible.mockRestore()
+    full.mockRestore()
+    if (clipboard) Object.defineProperty(navigator, 'clipboard', clipboard)
+    else Reflect.deleteProperty(navigator, 'clipboard')
+  }
 })
 
 it('retains partial failed tool arguments as observational input and never claims invocation or result', async () => {

@@ -43,3 +43,23 @@
 @media (pointer: coarse) {
   .execution-log > summary { display: list-item; align-content: center; min-height: 44px; }
 }
+
+.timeline-row:has(> .notebook-cell) { padding-block: 0; }
+.notebook-cell { margin-block: 0; }
+.notebook-cell .tool-source { padding-block: 0 .4rem; }
+.notebook-cell .tool-results { padding-block: 0 .4rem; }
+.notebook-cell .tool-heading { flex: 1 1 auto; align-items: center; justify-content: flex-start; gap: .1rem .55rem; padding: .2rem 0; }
+.notebook-cell .tool-heading .execution-log { border: 0; padding: 0; }
+.notebook-cell .tool-heading .execution-log[open] { flex-basis: 100%; }
+.notebook-cell .tool-heading .execution-log > summary { padding: .15rem .2rem; font-weight: 400; }
+.notebook-cell h4 { margin: 0; }
+.notebook-cell .message-content-bar,
+.notebook-cell .tool-source .message-code-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 0 .4rem; }
+.notebook-cell .message-content-bar .message-content-actions { margin-block: 0; margin-inline-start: auto; }
+.notebook-cell .message-content-bar button.message-copy,
+.notebook-cell .message-code-bar button.message-copy { min-inline-size: 32px; padding-inline: .35rem; }
+.notebook-cell .message-copy-status { flex-basis: 100%; }
+@media (pointer: coarse) {
+  .notebook-cell .message-content-bar button.message-copy,
+  .notebook-cell .message-code-bar button.message-copy { min-inline-size: 44px; }
+}
