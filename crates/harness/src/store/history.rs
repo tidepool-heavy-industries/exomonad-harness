@@ -208,6 +208,26 @@ impl Store {
     /// An oversized Item is identified by its content hash and position. It is
     /// never silently skipped, and a caller can explicitly request `skip_offset`.
     pub fn history_page(&self, id: &RequestId, offset: u64, limit: usize) -> Result<HistoryPage> {
+        self.history_page_at(id, offset, limit, false)
+    }
+
+    /// Read unsequenced chat items with the request's original positions and parent.
+    pub(crate) fn legacy_history_page(
+        &self,
+        id: &RequestId,
+        offset: u64,
+        limit: usize,
+    ) -> Result<HistoryPage> {
+        self.history_page_at(id, offset, limit, true)
+    }
+
+    fn history_page_at(
+        &self,
+        id: &RequestId,
+        offset: u64,
+        limit: usize,
+        legacy: bool,
+    ) -> Result<HistoryPage> {
         let limit = limit.clamp(1, MAX_HISTORY_ITEMS);
         let offset = i64::try_from(offset).map_err(|_| StoreError::InvalidHistoryOffset)?;
         let c = self.lock()?;
@@ -226,11 +246,17 @@ impl Store {
             .optional()?
             .ok_or_else(|| StoreError::MissingRequest(id.0.clone()))?;
         let metadata = {
-            let mut query = c.prepare(
+            let membership = if legacy {
+                super::chat::LEGACY_CHAT_ITEM
+            } else {
+                "1"
+            };
+            let mut query = c.prepare(&format!(
                 "SELECT ri.position,ri.item_hash,length(CAST(i.json AS BLOB)) \
                  FROM request_items ri JOIN items i ON i.hash=ri.item_hash \
-                 WHERE ri.request_id=?1 AND ri.position>=?2 ORDER BY ri.position LIMIT ?3",
-            )?;
+                 WHERE ri.request_id=?1 AND ri.position>=?2 AND ({membership}) \
+                 ORDER BY ri.position LIMIT ?3"
+            ))?;
             query
                 .query_map(
                     params![id.0, offset, i64::try_from(limit + 1).unwrap()],

@@ -14,6 +14,17 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::HashSet;
 
+// Legacy chat consists of unsequenced conversation items, with publication
+// evidence checked against the exact source occurrence of reconstructed items.
+pub(super) const LEGACY_CHAT_ITEM: &str = "ri.context_note = 0
+    AND json_extract(i.json, '$.type') != 'configuration_update'
+    AND NOT EXISTS (
+        SELECT 1 FROM events e WHERE e.kind = 'chat_message'
+        AND e.request_id = COALESCE(ri.source_request, ri.request_id)
+        AND json_extract(e.payload, '$.position') = COALESCE(ri.source_position, ri.position)
+        AND json_extract(e.payload, '$.hash') = ri.item_hash
+    )";
+
 #[derive(Debug, Serialize)]
 pub struct ChatTool {
     pub operation: OperationId,
@@ -203,7 +214,16 @@ impl Store {
         let cutover:i64=c.query_row("SELECT CAST(state AS INTEGER) FROM session_state WHERE session_id='harness:chat-cutover'",[],|r|r.get(0))?;
         // Source occurrence edges are proven by the context owner, not content equality.
         let lineage = "WITH RECURSIVE lineage(id) AS (SELECT id FROM requests WHERE id=?1 UNION SELECT r.parent_id FROM requests r JOIN lineage l ON r.id=l.id WHERE r.parent_id IS NOT NULL UNION SELECT ri.source_request FROM request_items ri JOIN lineage l ON ri.request_id=l.id WHERE ri.source_request IS NOT NULL)";
-        let legacy:bool=c.query_row(&format!("{lineage} SELECT EXISTS(SELECT 1 FROM request_items ri JOIN lineage l ON l.id=ri.request_id JOIN items i ON i.hash=ri.item_hash WHERE json_extract(i.json,'$.type')!='configuration_update' AND NOT EXISTS(SELECT 1 FROM events e WHERE e.kind='chat_message' AND e.request_id=COALESCE(ri.source_request,ri.request_id) AND json_extract(e.payload,'$.position')=COALESCE(ri.source_position,ri.position) AND json_extract(e.payload,'$.hash')=ri.item_hash))"),[head.map(|h|h.0.as_str())],|r|r.get(0))?;
+        let legacy: bool = c.query_row(
+            &format!(
+                "{lineage} SELECT EXISTS(
+                SELECT 1 FROM request_items ri JOIN lineage l ON l.id = ri.request_id
+                JOIN items i ON i.hash = ri.item_hash WHERE {LEGACY_CHAT_ITEM}
+            )"
+            ),
+            [head.map(|h| h.0.as_str())],
+            |r| r.get(0),
+        )?;
         let (selection, order) = match cursor {
             Cursor::After(_) => ("e.id>?2", "ASC"),
             Cursor::Before(_) => ("(?2 IS NULL OR e.id<?2)", "DESC"),
@@ -1151,6 +1171,65 @@ mod tests {
         assert_eq!(next.next_after, None);
     }
     #[test]
+    fn legacy_chat_excludes_authored_startup_notes_but_keeps_caller_seed() {
+        let target = crate::embedding::HostIdentity {
+            run: "run".into(),
+            actor: crate::model::AgentPath("/root".into()),
+            incarnation: "1".into(),
+        };
+        for caller in [None, Some("caller greeting")] {
+            let store = Store::memory().unwrap();
+            store
+                .bind_initial_embedded_binding(&target, None, &InputAuthority(target.clone()))
+                .unwrap();
+            let seed = store
+                .seed_initial_notes(
+                    &target,
+                    "startup",
+                    caller,
+                    &[crate::embedding::InitialContextNote {
+                        text: "authored startup context".into(),
+                        pin: None,
+                    }],
+                )
+                .unwrap()
+                .request;
+            let request = RequestId("first-chat".into());
+            store
+                .write_request(
+                    &request,
+                    Some(&seed),
+                    "/root",
+                    &[Item::user_text("chat greeting")],
+                    Usage::default(),
+                )
+                .unwrap();
+            store
+                .set_effort(&request, crate::model::Effort::Low)
+                .unwrap();
+
+            let chat = store
+                .chat_page_before(&origin(), Some(&request), None, 50)
+                .unwrap();
+            assert_eq!(chat.cutover_sequence, 0);
+            assert_eq!(chat.legacy_history, caller.is_some());
+            assert_eq!(chat.entries.len(), 1);
+            let seed_legacy = store.legacy_history_page(&seed, 0, 50).unwrap();
+            assert_eq!(seed_legacy.items.len(), usize::from(caller.is_some()));
+            if let Some(caller) = caller {
+                assert_eq!(seed_legacy.items[0].item.0["content"], caller);
+            }
+            let current_legacy = store.legacy_history_page(&request, 0, 50).unwrap();
+            assert_eq!(current_legacy.parent_id.as_deref(), Some(seed.0.as_str()));
+            assert!(current_legacy.items.is_empty());
+            let seed_audit = store.history_page(&seed, 0, 50).unwrap();
+            assert_eq!(
+                seed_audit.items.last().unwrap().item.0["content"],
+                "authored startup context"
+            );
+        }
+    }
+    #[test]
     fn reconstruction_has_no_new_publications_and_legacy_cutover_stays_explicit() {
         let store = Store::memory().unwrap();
         let source = RequestId("source".into());
@@ -1176,6 +1255,14 @@ mod tests {
             .chat_page(&origin(), Some(&compacted), 0, 100)
             .unwrap();
         assert_eq!(page.entries.len(), 1);
+        assert!(!page.legacy_history);
+        assert!(
+            store
+                .legacy_history_page(&compacted, 0, 100)
+                .unwrap()
+                .items
+                .is_empty()
+        );
         store
             .lock()
             .unwrap()
@@ -1283,6 +1370,7 @@ mod publication_boundary_tests {
             uuid::Uuid::new_v4()
         ));
         let head = RequestId("head".into());
+        let repeated = Item::user_text("same greeting before and after cutover");
         let marker;
         {
             let store = Store::open(&path).unwrap();
@@ -1291,11 +1379,13 @@ mod publication_boundary_tests {
                     &head,
                     None,
                     "/root",
-                    &[Item(
-                        json!({"type":"message","role":"user","content":"old"}),
-                    )],
+                    std::slice::from_ref(&repeated),
                     Usage::default(),
                 )
+                .unwrap();
+            store.set_effort(&head, crate::model::Effort::Low).unwrap();
+            store
+                .append_items(&head, std::slice::from_ref(&repeated))
                 .unwrap();
             marker = store
                 .record_event(Some(&head), "legacy_marker", &json!({}))
@@ -1306,12 +1396,7 @@ mod publication_boundary_tests {
         {
             let store = Store::open(&path).unwrap();
             store
-                .append_items(
-                    &head,
-                    &[Item(
-                        json!({"type":"message","role":"assistant","content":"new"}),
-                    )],
-                )
+                .append_items(&head, std::slice::from_ref(&repeated))
                 .unwrap();
             let origin = ActorOutputOrigin {
                 run: "run".into(),
@@ -1323,8 +1408,21 @@ mod publication_boundary_tests {
             assert!(page.legacy_history);
             assert_eq!(page.entries.len(), 1);
             assert!(
-                matches!(&page.entries[0],ChatEntry::Message{item,sequence,..}if item["content"]=="new"&&*sequence>marker)
+                matches!(&page.entries[0],ChatEntry::Message{item,sequence,..}if *item == repeated.0 && *sequence>marker)
             );
+            let first = store.legacy_history_page(&head, 0, 1).unwrap();
+            assert_eq!(first.items[0].position, 0);
+            assert_eq!(first.next_offset, Some(2));
+            let next = store
+                .legacy_history_page(&head, first.next_offset.unwrap(), 1)
+                .unwrap();
+            assert_eq!(next.items[0].position, 2);
+            assert_eq!(next.items[0].hash, first.items[0].hash);
+            assert_eq!(next.next_offset, None);
+            let audit = store.history_page(&head, 0, 100).unwrap();
+            assert_eq!(audit.items.len(), 4);
+            assert!(audit.items[1].item.is_configuration_update());
+            assert_eq!(audit.items[3].item, repeated);
         }
         std::fs::remove_file(path).unwrap();
     }

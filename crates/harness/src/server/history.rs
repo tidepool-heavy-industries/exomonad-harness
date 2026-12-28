@@ -20,6 +20,8 @@ pub(super) struct HistoryQuery {
     #[serde(default)]
     offset: WireU64,
     limit: Option<usize>,
+    #[serde(default)]
+    legacy: bool,
 }
 
 pub(super) async fn request_history(
@@ -39,7 +41,12 @@ pub(super) async fn request_history(
         return (StatusCode::BAD_REQUEST, "invalid history page bounds").into_response();
     }
     let page = tokio::task::spawn_blocking(move || {
-        store.history_page(&RequestId(request_id), query.offset.get(), limit)
+        let id = RequestId(request_id);
+        if query.legacy {
+            store.legacy_history_page(&id, query.offset.get(), limit)
+        } else {
+            store.history_page(&id, query.offset.get(), limit)
+        }
     })
     .await;
     let page = match page {
@@ -120,6 +127,17 @@ mod tests {
             page["oversizedItem"]["hash"]
         );
         assert_eq!(oversized["items"].as_array().unwrap().len(), 0);
+        let legacy = client
+            .get(format!("{url}?offset=1&limit=1&legacy=true"))
+            .bearer_auth(SECRET)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(legacy.status(), StatusCode::OK);
+        let legacy: serde_json::Value = legacy.json().await.unwrap();
+        assert_eq!(legacy["items"], json!([]));
+        assert!(legacy["nextOffset"].is_null());
+        assert!(legacy["oversizedItem"].is_null());
         let missing = client
             .get(format!("http://{address}/api/history/missing"))
             .bearer_auth(SECRET)
