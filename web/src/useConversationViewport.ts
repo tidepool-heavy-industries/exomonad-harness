@@ -24,8 +24,13 @@ function visibleRow(content: HTMLElement, boundary: number) {
     return rectangle.height > 0 && rectangle.bottom > boundary
   }
   const row = Array.from(content.querySelectorAll<HTMLElement>(ROW)).find(intersects)
-  // Expanded tool disclosures have stable child rows of their own.
-  return row && (Array.from(row.querySelectorAll<HTMLElement>(ROW)).find(intersects) ?? row)
+  // Prefer a nested tool or notebook output when it crosses the reading edge.
+  // A result below the current cell's source cannot anchor that source.
+  const nested = row && Array.from(row.querySelectorAll<HTMLElement>(ROW)).find(child => {
+    const rectangle = child.getBoundingClientRect()
+    return rectangle.top <= boundary && rectangle.bottom > boundary
+  })
+  return nested ?? row
 }
 
 function isPage(element: HTMLElement) { return element === document.scrollingElement }

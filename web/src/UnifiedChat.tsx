@@ -126,7 +126,11 @@ function UnifiedChatView({ viewportRef, contentRef, viewportKey, origin, request
     {(reading || newActivity) && <div className="chat-follow-controls">
       <button type="button" className="new-activity" onClick={returnToLatest}>{newActivity ? 'New activity ↓' : 'Jump to latest ↓'}</button>
     </div>}
-    <div className="toolbar"><h2>Conversation</h2><div className="host-actions"><button type="button" disabled={!ready} onClick={returnToLatest}>Latest messages</button><button type="button" disabled={!ready} onClick={refresh}>Refresh conversation</button></div></div>
+    <h2 className="visually-hidden">Conversation</h2>
+    <div className="conversation-history-actions">
+      <button type="button" disabled={!ready} onClick={returnToLatest}>Latest messages</button>
+      <button type="button" disabled={!ready} onClick={refresh}>Refresh conversation</button>
+    </div>
     {!ready && <p role="status">Host unavailable; retained conversation entries remain visible.</p>}
     {!modelOrigin && liveOutput.length > 0 && <p role="status">Live output is unavailable for this actor.</p>}
     {issue && <div role="alert"><p>{issue}</p><button type="button" disabled={!ready} onClick={refresh}>Retry conversation</button></div>}

@@ -29,26 +29,27 @@ describe('unified conversation pages', () => {
 
   it('keeps tool input visible and execution disclosure open when a preview becomes retained history', async () => {
     const modelOrigin = { kind: 'embedded' as const, run: 'r', actor: '/worker', incarnation: 'one' }
-    const live = { origin: modelOrigin, requestId: 'req', itemId: 'cell', channel: 'tool_input' as const, index: '0', text: 'observe value', streaming: true, version: '1', overflow: false, committedHash: null }
+    const live = { origin: modelOrigin, requestId: 'req', itemId: 'cell', channel: 'tool_input' as const, toolName: 'haskell', index: '0', text: 'observe value', streaming: true, version: '1', overflow: false, committedHash: null }
     let entries: unknown[] = []
     vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ origin, entries, cutoverSequence: '0', legacyHistory: false, nextAfter: null, previousBefore: null }))))
     const mounted = render(<UnifiedChat origin={origin} modelOrigin={modelOrigin} ready active={false} liveOutput={[live]} />)
-    const group = await screen.findByLabelText('Tool activity group') as HTMLDetailsElement
-    expect(group.querySelector('.tool-source')).toBeNull()
-    group.open = true; fireEvent(group, new Event('toggle'))
-    expect(screen.getByText('observe value')).toBeVisible()
-    const disclosure = screen.getByText('Tool evidence').closest('details')!
+    const cell = await screen.findByRole('region', { name: 'haskell tool call' })
+    expect(cell).toBeVisible()
+    expect(screen.getByLabelText('Input')).toHaveTextContent('observe value')
+    expect(screen.queryByLabelText('Tool activity group')).toBeNull()
+    const disclosure = screen.getByText('Cell details').closest('details')!
     disclosure.open = true; fireEvent(disclosure, new Event('toggle'))
     const hash = 'a'.repeat(64)
     entries = [{ sequence: '2', kind: 'message', requestId: 'req', position: '0', hash, providerItemId: 'cell', inputOperation: null,
       tool: { operation: { origin: modelOrigin, request: 'req', call: 'call' }, invocation: { request: 'req', position: '0', hash } },
       item: { type: 'custom_tool_call', id: 'cell', name: 'haskell', call_id: 'call', input: 'observe value' } }]
     mounted.rerender(<UnifiedChat origin={origin} revision="2" modelOrigin={modelOrigin} ready active={false} liveOutput={[live]} />)
-    await screen.findByRole('heading', { name: 'haskell' })
+    await screen.findByRole('heading', { name: 'Haskell' })
     expect(screen.getByLabelText('Input')).toBeVisible()
     expect(screen.getByLabelText('Input').textContent).toBe('observe value')
-    expect(screen.getByText('Tool evidence').closest('details')).toHaveAttribute('open')
-    expect(screen.getByText('No loaded result')).toBeVisible()
+    expect(screen.getByText('Cell details').closest('details')).toHaveAttribute('open')
+    expect(screen.getByText('No result loaded')).toBeVisible()
+    expect(screen.getByRole('region', { name: 'haskell tool call' })).toBe(cell)
     expect(screen.queryByText('Running')).toBeNull()
     const jobs = [
       { id: 'unrelated', nodeId: 'worker', kind: 'job' as const, label: 'job', state: 'running', requestId: 'other-request', callId: 'call' },
@@ -58,7 +59,7 @@ describe('unified conversation pages', () => {
     expect(screen.getByText(/Host duration: 1.5 s/)).toBeVisible()
     expect(screen.queryByText(/Tool running/)).toBeNull()
   })
-  it('retains group and row disclosures when older adjacent tools are prepended', async () => {
+  it('retains cell evidence and result disclosure when older notebook entries are prepended', async () => {
     const height = vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(312)
     const scroll = vi.spyOn(HTMLElement.prototype, 'scrollHeight', 'get').mockReturnValue(600)
     const modelOrigin = { kind: 'embedded' as const, run: 'r', actor: '/worker', incarnation: 'one' }
@@ -70,19 +71,52 @@ describe('unified conversation pages', () => {
       return new Response(JSON.stringify({ origin, entries: older ? [tool('1')] : [tool('2'), { ...tool('2'), sequence: '3', item: { type: 'custom_tool_call_output', call_id: '2', output: 'Long retained result\n'.repeat(100) } }], cutoverSequence: '0', legacyHistory: false, nextAfter: null, previousBefore: older ? null : '2' }))
     }))
     render(<UnifiedChat origin={origin} modelOrigin={modelOrigin} ready active={false} />)
-    const group = await screen.findByLabelText('Tool activity group') as HTMLDetailsElement
-    group.open = true; fireEvent(group, new Event('toggle'))
-    const evidence = screen.getByText('Tool evidence').closest('details')!
+    await screen.findByRole('heading', { name: 'Haskell' })
+    const evidence = screen.getByText('Cell details').closest('details')!
     evidence.open = true; fireEvent(evidence, new Event('toggle'))
     fireEvent.click(screen.getByRole('button', { name: 'Expand Result 3' }))
     fireEvent.click(screen.getByRole('button', { name: 'Load older messages' }))
-    await waitFor(() => expect(screen.getAllByRole('heading', { name: 'haskell' })).toHaveLength(2))
-    expect(screen.getByLabelText('Tool activity group')).toHaveAttribute('open')
-    const retained = screen.getAllByText('Tool evidence')[1]!.closest('details')!
+    await waitFor(() => expect(screen.getAllByRole('heading', { name: 'Haskell' })).toHaveLength(2))
+    const retained = screen.getAllByText('Cell details')[1]!.closest('details')!
     expect(retained).toHaveAttribute('open')
     expect(screen.getAllByLabelText('Input')[1]).toBeVisible()
     expect(screen.getByRole('button', { name: 'Collapse Result 3' })).toHaveAttribute('aria-expanded', 'true')
     height.mockRestore(); scroll.mockRestore()
+  })
+  it('shows the exact notebook result once and keeps its publication key when it moves into the cell', async () => {
+    const modelOrigin = { kind: 'embedded' as const, run: 'r', actor: '/worker', incarnation: 'one' }
+    const hash = 'a'.repeat(64)
+    const operation = { origin: modelOrigin, request: 'cell-request', call: 'cell' }
+    const tool = { operation, invocation: { request: operation.request, position: '0', hash } }
+    const base = { kind: 'message' as const, hash, position: '0', providerItemId: null, inputOperation: null }
+    const call = { ...base, sequence: '1', requestId: operation.request, tool,
+      item: { type: 'function_call', name: 'haskell_sync', call_id: operation.call, arguments: { source: 'display (2 + 2)' } } }
+    const message = { ...base, sequence: '2', requestId: 'introduce', tool: null,
+      item: { type: 'message', role: 'assistant', content: 'The result is next.' } }
+    const result = { ...base, sequence: '3', requestId: 'claimant', tool,
+      item: { type: 'function_call_output', call_id: operation.call, output: 'private retained evidence' },
+      modelItem: { type: 'function_call_output', call_id: operation.call, output: '4' } }
+    const unrelated = { ...result, sequence: '4', tool: { ...tool, invocation: { ...tool.invocation, position: '1' } },
+      item: { ...result.item, output: 'Other result' }, modelItem: undefined }
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({
+      origin, entries: [call, message, result, unrelated], cutoverSequence: '0', legacyHistory: false, nextAfter: null, previousBefore: null,
+    }))))
+    render(<UnifiedChat origin={origin} modelOrigin={modelOrigin} ready active={false} />)
+    const cell = await screen.findByRole('region', { name: 'haskell_sync tool call' })
+    expect(screen.getByLabelText('Input')).toHaveTextContent('display (2 + 2)')
+    expect(screen.getAllByText('4', { exact: true })).toHaveLength(1)
+    const output = screen.getByLabelText('Result 3').closest<HTMLElement>('[data-sequence="3"]')!
+    expect(cell).toContainElement(output)
+    expect(output).toHaveAttribute('data-timeline-key')
+    expect(cell).not.toHaveTextContent('private retained evidence')
+    expect(screen.getByText('The result is next.')).toBeVisible()
+    const group = screen.getByLabelText('Tool activity group') as HTMLDetailsElement
+    expect(group).not.toHaveAttribute('open')
+    expect(screen.queryByText('Other result')).toBeNull()
+    group.open = true
+    fireEvent(group, new Event('toggle'))
+    expect(screen.getByText('Other result')).toBeVisible()
+    expect(cell).not.toHaveTextContent('Other result')
   })
   it('preserves server sequence order and rejects timestamp shaped alternatives', () => {
     const page = { origin, cutoverSequence: '4', legacyHistory: true, entries: [

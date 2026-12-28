@@ -1,20 +1,45 @@
-.tool-activity { margin-block: 20px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); min-width: 0; overflow-wrap: anywhere; }
-.tool-heading { display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: 8px 16px; padding: 10px 16px; border-bottom: 1px solid var(--line); }
-.tool-heading h3 { margin: 0; font: 600 14px/1.4 var(--mono); }
-.tool-status { color: var(--muted); font-size: 12px; }
-.tool-source { padding: 16px; }
-.tool-source .history-content, .tool-results .history-content { padding-bottom: 4px; }
-.tool-results { border-top: 1px solid var(--line); padding: 12px 16px; }
-.tool-results h4 { margin: 0 0 8px; font-size: 12px; color: var(--muted); font-weight: 500; }
-.execution-log { border-top: 1px solid var(--line); padding: 8px 16px; }
-.execution-log > summary { color: var(--muted); cursor: pointer; }
-.execution-log ol { margin-block: 12px; padding-inline-start: 20px; }
-.execution-log li { margin-block: 8px; }
-.execution-log p { max-width: var(--prose-measure); }
-.tool-activity > .timeline-metadata { padding: 4px 16px 8px; margin: 0; }
-@media (max-width: 700px) { .tool-heading, .tool-source, .tool-results, .execution-log { padding-inline: 12px; } }
+.tool-activity {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  margin-block: .5rem;
+  border: 1px solid var(--soft-line, var(--line));
+  border-radius: 8px;
+  background: var(--surface, var(--panel));
+}
+.tool-heading {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: .25rem 1rem;
+  padding: .6rem .85rem .4rem;
+}
+.tool-heading h3 { margin: 0; color: var(--ink); font-size: .85rem; font-weight: 600; }
+.tool-status { margin: 0; color: var(--muted); font-size: var(--diagnostic-size); }
+.tool-status-issue { color: var(--failed); }
+.tool-source, .tool-results, .execution-log, .tool-preview-notice { padding-inline: .85rem; }
+.tool-source { padding-block: .15rem .55rem; }
+.tool-results { border-block-start: 1px solid var(--soft-line, var(--line)); padding-block: .55rem; }
+.tool-results h4 { margin: 0 0 .3rem; color: var(--muted); font-size: var(--diagnostic-size); font-weight: 550; }
+.tool-result + .tool-result { margin-block-start: .65rem; }
+.tool-result[data-timeline-key] { scroll-margin-top: calc(var(--chat-attention-height, 0px) + var(--chat-jump-height, 0px) + 12px); }
+.execution-log { border-block-start: 1px solid var(--soft-line, var(--line)); color: var(--muted); font-size: var(--diagnostic-size); }
+.execution-log > summary { width: fit-content; padding-block: .35rem; cursor: pointer; }
+.execution-log > summary:hover { color: var(--ink); }
+.execution-log h4 { margin-block: .75rem .25rem; }
+.execution-log ol { margin-block: .5rem; padding-inline-start: 1.15rem; }
+.execution-log li { margin-block: .2rem; }
+.execution-log p { margin-block: .35rem; max-width: var(--prose-measure); }
+.tool-preview-notice { margin-block: 0 .6rem; color: var(--pending-text); font-size: var(--diagnostic-size); }
+.notebook-cell .tool-source { --content-preview-height: 12rem; }
+.notebook-cell .tool-results { --content-preview-height: 9rem; }
+.notebook-cell .tool-source .message-code-block { margin: 0; border: 0; border-radius: 0; background: transparent; }
+.notebook-cell .tool-source .message-code-bar { padding: 0; border: 0; background: transparent; }
+.notebook-cell .tool-source .message-code-block pre { background: transparent; padding: .15rem 0; }
+.notebook-cell .message-content-actions { margin-block-start: .2rem; }
+.notebook-cell .tool-source :is(button, summary),
+.notebook-cell .tool-results :is(button, summary) { font-size: var(--diagnostic-size); }
 
-.tool-result-excerpt { margin: 12px 16px 0; max-width: var(--prose-measure); }
-
-.tool-call-identity { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 12px; min-width: 0; }
-.tool-call-reference { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+@media (pointer: coarse) {
+  .execution-log > summary { display: list-item; align-content: center; min-height: 44px; }
+}

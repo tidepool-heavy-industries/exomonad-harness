@@ -33,7 +33,7 @@ describe('timeline projection evidence', () => {
     const entries = [call(1, 'issuance', issued), message(2, 'other', { type: 'message', role: 'assistant', content: 'interleaved' }), result(3, 'claimant', issued)]
     const rows = projectTimeline(origin, entries, [], modelOrigin).rows
     expect(rows.map(row => row.kind)).toEqual(['activity', 'entry', 'result'])
-    expect(rows[0]).toMatchObject({ results: [entries[2]] })
+    expect(rows[0]).toMatchObject({ results: [{ key: rows[2]!.key, entry: entries[2] }] })
     expect(rows[2]).toMatchObject({ invocationKey: rows[0]!.key, invocation: entries[0] })
     expect(rows.map(row => 'entry' in row ? row.entry.sequence : null)).toEqual(['1', '2', '3'])
   })
@@ -42,6 +42,18 @@ describe('timeline projection evidence', () => {
     expect(rows[0]).toMatchObject({ results: [] })
     expect(rows[1]).toMatchObject({ invocationKey: undefined })
     expect(rows[2]).toMatchObject({ invocationKey: undefined })
+  })
+  it('requires the exact invocation proof and refuses to choose between repeated input occurrences', () => {
+    const issued = tool('issuance')
+    const input = call(1, 'issuance', issued)
+    const exact = result(2, 'claimant', issued)
+    const wrongHash = result(3, 'claimant', { ...issued, invocation: { ...issued.invocation, hash: 'b'.repeat(64) } })
+    const wrongPosition = result(4, 'claimant', { ...issued, invocation: { ...issued.invocation, position: '1' } })
+    const rows = projectTimeline(origin, [input, exact, wrongHash, wrongPosition], [], modelOrigin).rows
+    expect(rows[0]).toMatchObject({ results: [{ key: rows[1]!.key, entry: exact }] })
+    expect(rows.slice(2)).toMatchObject([{ invocationKey: undefined }, { invocationKey: undefined }])
+    const repeated = projectTimeline(origin, [input, { ...input, sequence: '5' }, exact], [], modelOrigin).rows
+    expect(repeated).toMatchObject([{ results: [] }, { results: [] }, { invocationKey: undefined }])
   })
   it('keeps one stable root from streaming through final history and live eviction', () => {
     const streamed = projectTimeline(origin, [], [live], modelOrigin).rows

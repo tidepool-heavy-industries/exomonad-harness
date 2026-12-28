@@ -4,9 +4,10 @@ import { usePresentationChoice } from './presentation-state'
 import HistoryItem, { readable, haskellSource, ordinaryItem } from './HistoryItem'
 import { MessageContent, useStreamingText } from './MessagePresentation'
 import { PresentationDetails, PresentationMemory } from './presentation-state'
-import type { MessageEntry, TimelineRow, ToolOperation } from './chat-timeline'
+import type { MessageEntry, TimelineRow, ToolOperation, ToolResultRow } from './chat-timeline'
 import type { HarnessViewModel } from './view-model'
 import { originKey, type LiveOutput, type OutputOrigin } from './live-output'
+import { isNotebookActivity } from './tool-sequences'
 
 export type ExchangeObservation = Pick<HarnessViewModel['timeline'][number], 'id' | 'state' | 'detail' | 'failure' | 'startedAtMs' | 'endedAtMs'>
 export type ToolJobObservation = HarnessViewModel['timeline'][number]
@@ -36,42 +37,65 @@ export function toolJobs(index: ToolJobIndex, operation?: ToolOperation): readon
     : noJobs
 }
 
-/** A result's publication is evidence of availability, not of successful execution. */
+/** Quiet statuses come from observed jobs. Full settlement evidence remains in the disclosure. */
+export function visibleJobState(state: string): boolean {
+  return ['queued', 'pending', 'running', 'failed', 'cancelled', 'interrupted', 'cancellation_unconfirmed'].includes(state)
+}
+
 export default function ToolActivity({ row, streamingActive, exchange, jobs = noJobs }: {
   row: Extract<TimelineRow, { kind: 'activity' | 'live' }>; streamingActive: boolean; exchange?: ExchangeObservation; jobs?: readonly ToolJobObservation[]
 }) {
+  const notebook = isNotebookActivity(row)
   const entry = row.kind === 'activity' ? row.entry : undefined
   const view = entry ? readable(entry.item) : undefined
   const results = row.kind === 'activity' ? row.results : []
   const name = entry ? toolCallName(entry) : row.kind === 'live' ? row.live.find(item => item.toolName)?.toolName ?? 'Tool call' : 'Tool call'
-  const status = row.kind === 'live'
-    ? exchange?.state === 'failed' ? 'Interrupted input preview' : row.live.some(item => item.streaming) && streamingActive ? 'Streaming input' : 'Input preview'
-    : results.length ? 'Result retained' : entry?.tool ? 'No loaded result' : 'Operation ownership unavailable'
-  const excerpt = results.map(result => resultExcerpt(ordinaryItem(result))).find(Boolean)
-  return <section className="tool-activity" aria-label={`${name} tool call`}>
-    <header className="tool-heading"><div className="tool-call-identity"><h3>{name}</h3>{entry && <span className="tool-call-reference">Call {entry.sequence}</span>}</div><span className="tool-status">{jobs.length ? `${jobs.map(job => `Tool ${job.state.replaceAll('_', ' ')}`).join(' · ')} · ` : ''}{status}</span></header>
-    {excerpt && <p className="tool-result-excerpt"><strong>Result excerpt:</strong> {excerpt}</p>}
+  const interrupted = row.kind === 'live' && exchange?.state === 'failed'
+  const streaming = row.kind === 'live' && streamingActive && row.live.some(item => item.streaming)
+  const inputStatus = interrupted ? 'Interrupted input preview' : streaming ? 'Streaming input' : 'Input preview'
+  const resultStatus = entry?.tool ? 'No result loaded' : 'Operation ownership unavailable'
+  const status = row.kind === 'live' ? inputStatus : results.length === 0 ? resultStatus : notebook ? undefined : 'Result retained'
+  const jobStates = [...new Set(jobs.filter(job => visibleJobState(job.state)).map(job => job.state))]
+  const notices = [...jobStates.map(state => `Job ${state.replaceAll('_', ' ')}`), ...(status ? [status] : [])]
+  const issue = interrupted || jobStates.some(state => state === 'failed' || state === 'interrupted' || state === 'cancellation_unconfirmed')
+  return <section className={notebook ? 'tool-activity notebook-cell' : 'tool-activity'} aria-label={`${name} tool call`}>
+    <header className="tool-heading">
+      <h3>{notebook ? 'Haskell' : name}</h3>
+      {notices.length > 0 && <span className={issue ? 'tool-status tool-status-issue' : 'tool-status'}>{notices.join(' · ')}</span>}
+    </header>
     <div className="tool-source" translate="no">{row.kind === 'live'
-      ? row.live.map((item, index) => <LiveToolContent key={index} item={item} streamingActive={streamingActive} index={index} />)
+      ? row.live.map((item, index) => <LiveToolContent key={index} item={item} streamingActive={streamingActive} index={index} notebook={notebook} />)
       : view?.texts.map((part, index) => <MessageContent key={index} text={part.text} copyText={part.copyText} language={part.language}
-        label={part.label} memoryKey={`part:${index}`} bounded />)}</div>
+        label={part.label} memoryKey={`part:${index}`} bounded showLanguage={!notebook} />)}</div>
     {entry && !view && <HistoryItem listItem={false} diagnostics={false} entry={{ position: entry.position, hash: entry.hash, item: entry.item }} />}
-    {row.kind === 'live' && row.live.some(item => item.overflow) && <p className="hint">Partial live preview. Completed content will be available in retained history.</p>}
-    {results.length > 0 && <div className="tool-results"><h4>Result</h4>{results.map(result => {
-      const resultView = readable(ordinaryItem(result))
-      return <PresentationMemory key={result.sequence} namespace={`result:${result.sequence}`}>{resultView ? resultView.texts.map((part, index) =>
-        <MessageContent key={index} text={part.text} copyText={part.copyText} label={`Result ${result.sequence}`} memoryKey={`result:${index}`} bounded />)
-        : <HistoryItem listItem={false} diagnostics={false} entry={{ position: result.position, hash: result.hash, item: result.item, modelItem: result.modelItem }} />}
-      </PresentationMemory>
-    })}</div>}
-    <PresentationDetails memoryKey="execution" className="execution-log" summary="Tool evidence" lazy>
+    {row.kind === 'live' && row.live.some(item => item.overflow) && <p className="tool-preview-notice">Partial input preview</p>}
+    {results.length > 0 && <div className="tool-results">
+      <h4>{notebook ? 'Output' : 'Result'}</h4>
+      {results.map(result => <ToolOutput key={result.key} result={result} notebook={notebook} />)}
+    </div>}
+    <PresentationDetails memoryKey="execution" className="execution-log" summary={notebook ? 'Cell details' : 'Tool evidence'} lazy>
       <ToolExecutionEvidence entry={entry} results={results} jobs={jobs} exchange={exchange} />
     </PresentationDetails>
   </section>
 }
 
+function ToolOutput({ result, notebook }: { result: ToolResultRow; notebook: boolean }) {
+  const entry = result.entry
+  const view = readable(ordinaryItem(entry))
+  const parts = view?.texts.filter(part => part.text !== '')
+  return <div className="tool-result" data-timeline-key={notebook ? result.key : undefined}
+    data-sequence={notebook ? entry.sequence : undefined} tabIndex={notebook ? -1 : undefined}>
+    <PresentationMemory namespace={`result:${entry.sequence}`}>
+      {!view ? <HistoryItem listItem={false} diagnostics={false} entry={entry} />
+        : !parts?.length ? <p className="tool-status">No text output</p>
+        : parts.map((part, index) => <MessageContent key={index} text={part.text} copyText={part.copyText}
+          label={`Result ${entry.sequence}`} memoryKey={`result:${index}`} bounded />)}
+    </PresentationMemory>
+  </div>
+}
+
 function ToolExecutionEvidence({ entry, results, jobs, exchange }: {
-  entry?: MessageEntry; results: readonly MessageEntry[]; jobs: readonly ToolJobObservation[]; exchange?: ExchangeObservation
+  entry?: MessageEntry; results: readonly ToolResultRow[]; jobs: readonly ToolJobObservation[]; exchange?: ExchangeObservation
 }) {
   const elapsed = exchange?.startedAtMs !== undefined && exchange.endedAtMs !== undefined && exchange.endedAtMs >= exchange.startedAtMs
     ? (exchange.endedAtMs - exchange.startedAtMs) / 1000 : undefined
@@ -83,25 +107,25 @@ function ToolExecutionEvidence({ entry, results, jobs, exchange }: {
           {job.startedAtMs !== undefined && job.endedAtMs !== undefined && job.endedAtMs >= job.startedAtMs
             ? ` Host duration: ${new Intl.NumberFormat(undefined, { maximumFractionDigits: 3 }).format((job.endedAtMs - job.startedAtMs) / 1000)} s.` : ' Duration unavailable.'}
         </li>)}
-        {results.map(result => <li key={result.sequence}>Tool result available.</li>)}
+        {results.map(result => <li key={result.key}>Tool result available.</li>)}
       </ol>
       {!results.length && entry && <p>No result is loaded for this call.{!jobs.length && ' Its execution outcome is unknown.'}</p>}
       {exchange && <p>Model exchange: {exchange.state.replaceAll('_', ' ')}{elapsed !== undefined && ` · ${new Intl.NumberFormat(undefined, { maximumFractionDigits: 3 }).format(elapsed)} s total`}.
         <span className="hint"> Exchange timing includes model activity; it is not this cell’s execution time.</span></p>}
       <p className="hint">Compiler phases and individual effects are not reported by this host interface.</p>
       {entry && <ToolEvidence entry={entry} label="Tool" />}
-      {results.map(result => <ToolEvidence key={result.sequence} entry={result} label="Result" />)}
+      {results.map(result => <ToolEvidence key={result.key} entry={result.entry} label="Result" />)}
   </>
 }
 
-function LiveToolContent({ item, streamingActive, index }: { item: LiveOutput; streamingActive: boolean; index: number }) {
+function LiveToolContent({ item, streamingActive, index, notebook }: { item: LiveOutput; streamingActive: boolean; index: number; notebook: boolean }) {
   const preview = useStreamingText(item.text, item.streaming && streamingActive)
   const source = useMemo(() => haskellSource(item.toolName, item.channel === 'tool_input' ? 'custom_tool_call' : 'function_call', preview),
   [preview, item.toolName, item.channel])
   // Unidentified/incomplete JSON stays literal; only the ordinary parser extracts source.
   const copy = item.channel === 'tool_input' || source === undefined || preview !== item.text ? item.text : source
   return <MessageContent text={source ?? preview} copyText={copy} language={source !== undefined ? 'haskell' : undefined}
-    label={source !== undefined || item.channel === 'tool_input' ? 'Input' : 'Arguments'} memoryKey={`part:${index}`} bounded />
+    label={source !== undefined || item.channel === 'tool_input' ? 'Input' : 'Arguments'} memoryKey={`part:${index}`} bounded showLanguage={!notebook} />
 }
 
 function ToolEvidence({ entry, label }: { entry: MessageEntry; label: 'Tool' | 'Result' }) {
@@ -115,37 +139,7 @@ function ToolEvidence({ entry, label }: { entry: MessageEntry; label: 'Tool' | '
   </div>
 }
 
-/** Call references use the input's publication sequence, not an inferred execution order. */
 export function toolCallName(entry: MessageEntry): string {
   const item = ordinaryItem(entry)
   return item && typeof item === 'object' && 'name' in item && typeof item.name === 'string' ? item.name : 'Tool call'
-}
-
-export function toolInputExcerpt(entry: MessageEntry): string | undefined {
-  const item = ordinaryItem(entry)
-  if (!item || typeof item !== 'object') return undefined
-  if ('input' in item && typeof item.input === 'string') return literalExcerpt(item.input)
-  if (!('arguments' in item)) return undefined
-  const source = haskellSource(toolCallName(entry), 'function_call', item.arguments)
-  const input = source ?? (typeof item.arguments === 'string' ? item.arguments : undefined)
-  return input === undefined ? undefined : literalExcerpt(input)
-}
-
-/** Literal excerpt only: publication never establishes an execution outcome. */
-export function resultExcerpt(item: unknown): string | undefined {
-  if (!item || typeof item !== 'object' || !('output' in item)) return undefined
-  const output = item.output
-  const texts = typeof output === 'string' ? [output] : Array.isArray(output)
-    ? output.flatMap(block => block && typeof block === 'object' && ['text', 'output_text'].includes(block.type) && typeof block.text === 'string' ? [block.text] : []) : []
-  for (const text of texts) {
-    const excerpt = literalExcerpt(text)
-    if (excerpt) return excerpt
-  }
-  return undefined
-}
-
-/** Keep previews literal and bounded without splitting a retained multi-line value. */
-export function literalExcerpt(text: string): string | undefined {
-  const line = /\S[^\r\n]*/.exec(text)?.[0]?.trim()
-  return line ? line.length > 180 ? `${line.slice(0, 180).replace(/[\uD800-\uDBFF]$/, '')}…` : line : undefined
 }

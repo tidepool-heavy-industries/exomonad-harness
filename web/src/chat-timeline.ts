@@ -7,11 +7,12 @@ export type { ChatTool } from './generated/chat'
 
 export type ToolOperation = ChatOperation
 export type MessageEntry = Extract<UnifiedEntry, { kind: 'message' }>
+export type ToolResultRow = { kind: 'result'; key: string; entry: MessageEntry; invocationKey?: string; invocation?: MessageEntry }
 export type TimelineRow =
   | { kind: 'entry'; key: string; entry: UnifiedEntry }
   | { kind: 'live'; key: string; live: readonly LiveOutput[] }
-  | { kind: 'activity'; key: string; entry: MessageEntry; results: readonly MessageEntry[] }
-  | { kind: 'result'; key: string; entry: MessageEntry; invocationKey?: string; invocation?: MessageEntry }
+  | { kind: 'activity'; key: string; entry: MessageEntry; results: readonly ToolResultRow[] }
+  | ToolResultRow
 
 function sameItems<T>(previous: readonly T[], next: readonly T[]) {
   return previous.length === next.length && previous.every((item, index) => item === next[index])
@@ -22,11 +23,17 @@ export function reuseTimelineRow(previous: TimelineRow | undefined, next: Timeli
   if (!previous || previous.kind !== next.kind) return next
   if (previous.kind === 'live' && next.kind === 'live') return sameItems(previous.live, next.live) ? previous : next
   if (previous.kind === 'live' || next.kind === 'live' || previous.entry !== next.entry) return next
-  if (previous.kind === 'activity' && next.kind === 'activity') return sameItems(previous.results, next.results) ? previous : next
-  if (previous.kind === 'result' && next.kind === 'result') {
-    return previous.invocation === next.invocation && previous.invocationKey === next.invocationKey ? previous : next
+  if (previous.kind === 'activity' && next.kind === 'activity') {
+    return previous.results.length === next.results.length
+      && previous.results.every((result, index) => sameToolResult(result, next.results[index]!)) ? previous : next
   }
+  if (previous.kind === 'result' && next.kind === 'result') return sameToolResult(previous, next) ? previous : next
   return previous
+}
+
+function sameToolResult(previous: ToolResultRow, next: ToolResultRow) {
+  return previous.key === next.key && previous.entry === next.entry
+    && previous.invocation === next.invocation && previous.invocationKey === next.invocationKey
 }
 
 const object = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -100,15 +107,24 @@ export function projectTimeline(origin: ActorOutputOrigin, entries: readonly Uni
     }
     return JSON.stringify(['publication', originId, entry.sequence])
   }
-  const invocations = new Map<string, MessageEntry>()
-  const results = new Map<string, MessageEntry[]>()
-  for (const entry of entries) if (entry.kind === 'message' && entry.tool) {
+  const invocations = new Map<string, MessageEntry | undefined>()
+  for (const entry of entries) if (entry.kind === 'message' && entry.tool && toolKind(entry) === 'invocation') {
     const key = operationKey(entry.tool.operation)
-    if (toolKind(entry) === 'invocation') invocations.set(key, entry)
-    if (toolKind(entry) === 'result') {
-      const group = results.get(key)
-      if (group) group.push(entry)
-      else results.set(key, [entry])
+    invocations.set(key, invocations.has(key) ? undefined : entry)
+  }
+  const results = new Map<MessageEntry, ToolResultRow[]>()
+  const resultRows = new Map<MessageEntry, ToolResultRow>()
+  for (const entry of entries) if (entry.kind === 'message' && toolKind(entry) === 'result') {
+    const evidence = entry.tool?.invocation
+    const candidate = entry.tool && invocations.get(operationKey(entry.tool.operation))
+    const invocation = candidate && evidence && candidate.requestId === evidence.request
+      && candidate.position === evidence.position && candidate.hash === evidence.hash ? candidate : undefined
+    const row: ToolResultRow = { kind: 'result', key: rowKey(entry), entry, invocationKey: invocation && rowKey(invocation), invocation }
+    resultRows.set(entry, row)
+    if (invocation) {
+      const attached = results.get(invocation)
+      if (attached) attached.push(row)
+      else results.set(invocation, [row])
     }
   }
   const consumed = new Set<string>()
@@ -116,11 +132,9 @@ export function projectTimeline(origin: ActorOutputOrigin, entries: readonly Uni
     const key = rowKey(entry)
     if (entry.kind !== 'message') return { kind: 'entry', key, entry }
     if (groups.has(key)) consumed.add(key)
-    if (toolKind(entry) === 'invocation') return { kind: 'activity', key, entry, results: entry.tool ? results.get(operationKey(entry.tool.operation)) ?? [] : [] }
-    if (toolKind(entry) === 'result') {
-      const invocation = entry.tool ? invocations.get(operationKey(entry.tool.operation)) : undefined
-      return { kind: 'result', key, entry, invocationKey: invocation && rowKey(invocation), invocation }
-    }
+    if (toolKind(entry) === 'invocation') return { kind: 'activity', key, entry, results: results.get(entry) ?? [] }
+    const result = resultRows.get(entry)
+    if (result) return result
     return { kind: 'entry', key, entry }
   })
   for (const [key, output] of groups) if (!consumed.has(key)) rows.push({ kind: 'live', key, live: output.sort((a, b) => compareDecimal(a.version, b.version) || outputKey(a).localeCompare(outputKey(b))) })

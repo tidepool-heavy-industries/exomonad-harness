@@ -1,6 +1,6 @@
 .unified-chat { min-width: 0; min-height: 0; margin-block: 12px; padding-bottom: 1rem; }
 .unified-entries { display: flex; flex-direction: column; gap: .8rem; }
-.timeline-row { min-width: 0; scroll-margin-top: calc(var(--chat-attention-height, 0px) + var(--chat-jump-height, 0px) + 12px); border-bottom: 1px solid var(--line); padding-block: 8px; }
+.timeline-row { min-width: 0; scroll-margin-top: calc(var(--chat-attention-height, 0px) + var(--chat-jump-height, 0px) + 12px); padding-block: 4px; }
 .timeline-metadata { margin: 0; color: var(--muted); font-size: var(--diagnostic-size); }
 .timeline-metadata summary { cursor: pointer; width: fit-content; }
 .timeline-metadata p { margin: .25rem 0; overflow-wrap: anywhere; }
@@ -18,21 +18,26 @@
 .chat-attention button { flex-shrink: 0; }
 .timeline-metadata summary { padding-block: 4px; }
 
-.tool-sequence { margin-block: 12px; border-block: 1px solid var(--line); }
-.tool-sequence > summary { padding: 10px 0; cursor: pointer; font-size: 13px; color: var(--muted); }
-.tool-sequence-title { color: var(--ink); font-weight: 600; }
-.tool-sequence-result { display: block; margin-top: 4px; overflow-wrap: anywhere; }
-.tool-sequence-issue { display: inline-block; margin-inline-start: 12px; color: var(--failed); }
-.tool-sequence[open] > summary { border-bottom: 1px solid var(--line); }
-
-.tool-sequence-action { margin-inline-start: 12px; color: var(--accent); text-decoration: underline; text-underline-offset: 3px; }
-
-.tool-sequence-input { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; margin-top: 8px; color: var(--ink); }
-.tool-sequence-input strong, .tool-sequence-result strong { font-family: var(--mono); font-weight: 500; }
-.tool-sequence-input code { flex-basis: 100%; color: var(--muted); font: 12px/1.6 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
-.tool-sequence-result .tool-call-reference { color: inherit; }
-
-.tool-sequence-job { display: inline-block; margin-inline-start: 12px; }
+.conversation-history-actions { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: .25rem 1rem; }
+.conversation-history-actions button { padding: .3rem 0; border: 0; background: transparent; color: var(--muted); font-size: var(--diagnostic-size); }
+.conversation-history-actions button:hover:not(:disabled) { color: var(--ink); text-decoration: underline; }
+.tool-sequence { margin-block: .15rem; color: var(--muted); }
+.tool-sequence > summary {
+  display: list-item;
+  width: fit-content;
+  max-width: 100%;
+  padding: .25rem 0;
+  color: var(--muted);
+  cursor: pointer;
+}
+.tool-sequence > summary:hover { color: var(--ink); }
+.tool-sequence-title { font-weight: 550; }
+.tool-sequence-state { margin-inline-start: .7rem; font-size: var(--diagnostic-size); }
+.tool-sequence-issue { color: var(--failed); }
+.tool-sequence > [role="list"] { margin-block: .5rem; }
+@media (pointer: coarse) {
+  .tool-sequence > summary { align-content: center; min-height: 44px; }
+}
 
 /* The conversation viewport owns scroll anchoring across rendered updates. */
 .worker-chat-scroll:has(.unified-chat), .unified-chat { overflow-anchor: none; }
