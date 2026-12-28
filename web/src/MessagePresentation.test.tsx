@@ -1,10 +1,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
-import { MessageContent } from './MessagePresentation'
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { MessageContent, MessagePresentation } from './MessagePresentation'
 import { PresentationMemory } from './presentation-state'
 
 const clipboardDescriptor = Object.getOwnPropertyDescriptor(navigator, 'clipboard')
 afterEach(() => {
+  vi.useRealTimers()
   vi.restoreAllMocks()
   if (clipboardDescriptor) Object.defineProperty(navigator, 'clipboard', clipboardDescriptor)
   else Reflect.deleteProperty(navigator, 'clipboard')
@@ -41,6 +42,100 @@ describe('message presentation', () => {
     expect(screen.getByRole('link', { name: 'safe' })).toHaveAttribute('href', 'https://example.com')
     expect(screen.getByText('unsafe').getAttribute('href')).toBe('')
     expect(container.querySelector('script, iframe')).toBeNull()
+  })
+
+  it('normalizes heading levels within each message and keeps source-level emphasis', () => {
+    render(<><h2>Conversation</h2>
+      <MessagePresentation kind="assistant" title="First reply">
+        <MessageContent text={'## Summary\n\n#### Detail\n\n### Another detail\n\n# Follow-up\n\n## Option\n\n### Example'} label="Answer" format="markdown" />
+      </MessagePresentation>
+      <MessagePresentation kind="assistant" title="Second reply">
+        <MessageContent text="##### Independent" label="Answer" format="markdown" />
+      </MessagePresentation>
+    </>)
+    expect(screen.getAllByRole('heading').map(heading => [heading.tagName, heading.textContent])).toEqual([
+      ['H2', 'Conversation'], ['H3', 'First reply'], ['H4', 'Summary'], ['H5', 'Detail'],
+      ['H5', 'Another detail'], ['H4', 'Follow-up'], ['H5', 'Option'], ['H6', 'Example'],
+      ['H3', 'Second reply'], ['H4', 'Independent'],
+    ])
+    expect(screen.getByRole('heading', { name: 'Summary' })).toHaveClass('message-heading-2')
+    expect(screen.getByRole('heading', { name: 'Follow-up' })).toHaveClass('message-heading-1')
+  })
+
+  it('renders semantic GFM tables and task lists under the safe Markdown boundary', () => {
+    const text = [
+      '| Name | Value |', '| :--- | ---: |',
+      '| `left\\|right` | **λ** [safe](https://example.com) [unsafe](javascript:alert%281%29) |',
+      '', '- [x] Verified', '- [ ] Pending', '',
+      'See https://example.org and ~~earlier wording~~.',
+      '<img src="x" onerror="alert(1)">',
+    ].join('\n')
+    const { container } = render(<MessageContent text={text} label="Answer" format="markdown" />)
+    const table = screen.getByRole('table')
+    const header = within(table).getByRole('columnheader', { name: 'Value' })
+    expect(header).toHaveAttribute('scope', 'col')
+    expect(header).toHaveStyle({ textAlign: 'right' })
+    expect(within(table).getByRole('cell', { name: 'left|right' })).toBeVisible()
+    expect(within(table).getByRole('link', { name: 'safe' })).toHaveAttribute('href', 'https://example.com')
+    expect(within(table).getByText('unsafe')).toHaveAttribute('href', '')
+    expect(table.parentElement).toHaveAttribute('tabindex', '0')
+    const [verified, pending] = screen.getAllByRole('checkbox', { name: 'Task status' })
+    expect(verified).toBeChecked()
+    expect(verified).toBeDisabled()
+    expect(pending).not.toBeChecked()
+    expect(pending).toBeDisabled()
+    expect(screen.getByRole('link', { name: 'https://example.org' })).toHaveAttribute('href', 'https://example.org')
+    expect(container.querySelector('del')).toHaveTextContent('earlier wording')
+    expect(container.querySelector('img')).toBeNull()
+  })
+
+  it('preserves selection in a streaming table and copies the latest exact Markdown', async () => {
+    vi.useFakeTimers()
+    const writeText = clipboard()
+    const prefix = '| Name | Value |'
+    const first = prefix + '\n| --- | --- |\n| λ | 🐈 |'
+    const next = first + '\n| Another | Result |'
+    const view = (text: string, streaming: boolean) => <MessageContent text={text} label="Answer" format="markdown" streaming={streaming} />
+    const { rerender } = render(view(prefix, true))
+    expect(screen.queryByRole('table')).toBeNull()
+    rerender(view(first, true))
+    act(() => vi.advanceTimersByTime(80))
+    const cell = screen.getByRole('cell', { name: 'λ' })
+    const selection = window.getSelection()!
+    const range = document.createRange()
+    range.selectNodeContents(cell)
+    selection.addRange(range)
+    try {
+      rerender(view(next, true))
+      expect(screen.queryByRole('cell', { name: 'Another' })).toBeNull()
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Copy Answer' })) })
+      expect(writeText).toHaveBeenLastCalledWith(next)
+      act(() => vi.advanceTimersByTime(80))
+      expect(screen.getByRole('cell', { name: 'Another' })).toBeVisible()
+      expect(screen.getByRole('cell', { name: 'λ' })).toBe(cell)
+      expect(selection.toString()).toBe('λ')
+      rerender(view(next + '\n\nFinished.', false))
+      expect(screen.getByText('Finished.')).toBeVisible()
+      expect(selection.toString()).toBe('λ')
+    } finally {
+      selection.removeAllRanges()
+    }
+  })
+
+  it('keeps footnote links and their accessible descriptions local to each message', () => {
+    render(<>
+      <MessageContent text={'Alpha[^same]\n\n[^same]: First note'} label="First" format="markdown" />
+      <MessageContent text={'Beta[^same]\n\n[^same]: Second note'} label="Second" format="markdown" />
+    </>)
+    const [first, second] = screen.getAllByRole('link', { name: '1' })
+    expect(first).not.toHaveAttribute('href', second?.getAttribute('href'))
+    for (const [link, text] of [[first, 'First note'], [second, 'Second note']] as const) {
+      const id = link?.getAttribute('href')?.slice(1) ?? ''
+      const description = link?.getAttribute('aria-describedby') ?? ''
+      expect(document.getElementById(id)).toHaveTextContent(text)
+      expect(document.getElementById(description)).toHaveTextContent('Footnotes')
+      expect(link?.closest('.message-content')).toContainElement(document.getElementById(description))
+    }
   })
 
   it('copies exact code and source, preserving code feedback while streamed source changes', async () => {

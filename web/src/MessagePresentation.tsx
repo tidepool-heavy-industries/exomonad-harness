@@ -1,5 +1,7 @@
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import Markdown, { type Components } from 'react-markdown'
+import remarkGfm from 'remark-gfm'
+import type { Parents, Root } from 'hast'
 import './MessagePresentation.css'
 import { PresentationDetails, usePresentationChoice } from './presentation-state'
 import { copyText } from './clipboard'
@@ -88,6 +90,35 @@ function CodeBlock({ children, text, copyText = text, label, memoryKey, copy = t
   </div>
 }
 
+const headingTags = ['h1', 'h2', 'h3', 'h4', 'h5', 'h6']
+
+function rehypeMessageOutline(footnoteLabelId: string) {
+  return (tree: Root) => {
+    const outline: number[] = []
+    function visit(parent: Parents) {
+      for (const node of parent.children) {
+        if (node.type !== 'element') continue
+        const sourceLevel = headingTags.indexOf(node.tagName) + 1
+        if (node.properties.dataFootnoteRef) node.properties.ariaDescribedBy = [footnoteLabelId]
+        if (node.properties.id === 'footnote-label') {
+          node.properties.id = footnoteLabelId
+          node.tagName = 'h4'
+          node.properties.className = ['message-heading', 'message-heading-3']
+        } else if (sourceLevel > 0) {
+          // Message titles are h3. Descend one level for each authored child,
+          // even when the source starts deeper or skips heading levels.
+          while ((outline.at(-1) ?? 0) >= sourceLevel) outline.pop()
+          outline.push(sourceLevel)
+          node.tagName = `h${Math.min(6, 3 + outline.length)}`
+          node.properties.className = ['message-heading', `message-heading-${sourceLevel}`]
+        }
+        visit(node)
+      }
+    }
+    visit(tree)
+  }
+}
+
 /** Collapse the reading viewport, never the retained source or Markdown input. */
 export function MessageContent({ text, copyText = text, label, format = 'plain', language, streaming = false, copy = true, bounded = format === 'plain', memoryKey = label }: MessageContentProps) {
   const preview = useStreamingText(text, streaming)
@@ -110,12 +141,15 @@ export function MessageContent({ text, copyText = text, label, format = 'plain',
     return () => { observer?.disconnect(); window.removeEventListener('resize', measure) }
   }, [text, format, expanded, contentBounded])
   const components = useMemo<Components>(() => ({
-    h1: ({ children }) => <h4>{children}</h4>,
-    h2: ({ children }) => <h5>{children}</h5>,
-    h3: ({ children }) => <h6>{children}</h6>,
-    h4: ({ children }) => <h6>{children}</h6>,
-    h5: ({ children }) => <h6>{children}</h6>,
-    h6: ({ children }) => <h6>{children}</h6>,
+    table({ children }) {
+      return <div className="message-table-scroll" role="group" aria-label="Table" tabIndex={0}><table>{children}</table></div>
+    },
+    th({ children, style }) {
+      return <th scope="col" style={style}>{children}</th>
+    },
+    input({ checked }) {
+      return <input type="checkbox" checked={checked} disabled aria-label="Task status" />
+    },
     code({ children, className }) {
       return typeof children === 'string' && /(?:^|\s)language-(?:haskell|hs)(?:\s|$)/.test(className ?? '')
         ? <Code text={children} language="haskell" /> : <code className={className}>{children}</code>
@@ -127,7 +161,10 @@ export function MessageContent({ text, copyText = text, label, format = 'plain',
       return <CodeBlock text={codeText} label={label} memoryKey={`code:${node?.position?.start.offset ?? 0}`}>{children}</CodeBlock>
     },
   }), [label])
-  const markdown = useMemo(() => format === 'markdown' ? <Markdown skipHtml components={components}>{preview}</Markdown> : null, [format, preview, components])
+  const markdown = useMemo(() => format === 'markdown' ? <Markdown skipHtml components={components}
+    remarkPlugins={[remarkGfm]} remarkRehypeOptions={{ clobberPrefix: `user-content-${id}-` }}
+    rehypePlugins={[[rehypeMessageOutline, `${id}-footnote-label`]]}>{preview}</Markdown>
+    : null, [format, preview, components, id])
   const content = useMemo(() => format === 'markdown'
     ? markdown
     : language ? <CodeBlock text={preview} copyText={copyText} label={label} sourceLabel={label} memoryKey={`content:${memoryKey}`} bounded={bounded} copy={copy}>

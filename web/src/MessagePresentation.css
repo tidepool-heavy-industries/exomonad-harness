@@ -22,10 +22,18 @@
 .message-content-body > :last-child { margin-block-end: 0; }
 .message-content-plain .history-content { margin: 0; white-space: pre-wrap; font: var(--code-size)/1.65 var(--mono); overflow-wrap: anywhere; }
 .message-content-markdown p { margin-block: 0 1em; }
-.message-content-markdown h1, .message-content-markdown h2, .message-content-markdown h3, .message-content-markdown h4 { margin-block: 1.25em .5em; line-height: 1.3; }
-.message-content-markdown h1 { font-size: 1.6em; }
-.message-content-markdown h2 { font-size: 1.35em; }
-.message-content-markdown h3 { font-size: 1.15em; }
+:where(.message-content-markdown) .message-heading { margin-block: 1.25em .5em; color: var(--ink); font-size: 1em; line-height: 1.3; font-weight: 650; }
+.message-content-markdown .message-heading-1 { font-size: 1.5em; }
+.message-content-markdown .message-heading-2 { font-size: 1.3em; }
+.message-content-markdown .message-heading-3 { font-size: 1.15em; }
+.message-content-markdown .message-heading-4 { font-size: 1.05em; }
+.message-table-scroll { max-inline-size: 100%; overflow-x: auto; margin-block: 1em; }
+.message-table-scroll table { border-collapse: collapse; }
+.message-table-scroll :is(th, td) { min-inline-size: 8ch; max-inline-size: 32ch; padding: .4em .7em; border: 1px solid var(--line); vertical-align: top; text-align: start; overflow-wrap: anywhere; }
+.message-table-scroll th { background: var(--panel); font-weight: 650; }
+.message-content-markdown .task-list-item { list-style: none; }
+.message-content-markdown .task-list-item input { margin-inline: -1.25em .4em; }
+.message-content-markdown .footnotes { margin-block: 1.25em 0; padding-block-start: .75em; border-block-start: 1px solid var(--line); font-size: .9em; }
 .message-content-markdown ul, .message-content-markdown ol { margin-block: .5em 1em; padding-inline-start: 1.5em; }
 .message-content-markdown li { margin-block: .35em; }
 .message-content-markdown blockquote { margin-inline: 0; padding-inline-start: 1em; border-inline-start: 1px solid var(--line); color: var(--muted); }
