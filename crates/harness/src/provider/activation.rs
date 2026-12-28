@@ -43,8 +43,21 @@ impl Eq for RequestActivation {}
 pub enum InvocationRole {
     #[default]
     Domain,
+    /// An ordered domain invocation may settle its own request. Until it
+    /// finishes it still blocks settlement by every other invocation.
+    SettlingDomain,
     Observation,
     Settlement,
+}
+
+impl InvocationRole {
+    pub(crate) fn is_domain(self) -> bool {
+        matches!(self, Self::Domain | Self::SettlingDomain)
+    }
+
+    pub(crate) fn can_settle(self) -> bool {
+        matches!(self, Self::Settlement | Self::SettlingDomain)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

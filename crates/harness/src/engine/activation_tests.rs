@@ -111,12 +111,13 @@ impl Provider for Snapshot {
         match name {
             "reply" | "reply_no_context" | "reply_error" | "reply_uncertain" | "async_reply"
             | "foreign_terminal" => InvocationRole::Settlement,
+            "respond" | "progress" | "async_domain" => InvocationRole::SettlingDomain,
             "status" => InvocationRole::Observation,
             _ => InvocationRole::Domain,
         }
     }
     fn tool_scheduling(&self, name: &str) -> ToolScheduling {
-        if name == "async_reply" {
+        if matches!(name, "async_reply" | "async_domain") {
             ToolScheduling::Async
         } else {
             ToolScheduling::BeforeNextInference
@@ -154,7 +155,7 @@ impl Provider for Snapshot {
         }
         if !matches!(
             name,
-            "reply" | "reply_no_context" | "reply_error" | "reply_uncertain"
+            "reply" | "reply_no_context" | "reply_error" | "reply_uncertain" | "respond"
         ) {
             // The same JSON on an ordinary domain tool cannot stop inference.
             return ProviderCompletion::unedited(Ok(json!({"status":"replied"})));
@@ -293,6 +294,41 @@ fn output_count(completion: &EngineCompletion, id: &str) -> usize {
         .iter()
         .filter(|item| item.0["type"] == "function_call_output" && item.0["call_id"] == id)
         .count()
+}
+
+#[tokio::test]
+async fn domain_reply_waits_for_its_sibling_and_finishes_only_its_own_activation() {
+    let (engine, facts, store) = engine(
+        vec![
+            vec![call("early", "respond"), call("later", "respond")],
+            vec![call("inspect", "progress")],
+            vec![call("final", "respond")],
+        ],
+        true,
+        false,
+    );
+    let a = run(&engine, None).await;
+    assert_eq!(engine.client.requests.lock().unwrap().len(), 1);
+    assert_eq!(store.unread("/root").unwrap().len(), 1);
+    {
+        let facts = facts.lock().unwrap();
+        assert_eq!(facts.calls, ["early", "later"]);
+        assert_eq!(facts.refused.len(), 1);
+        assert_eq!(facts.refused[0].len(), 1);
+        assert_eq!(facts.refused[0][0].operation.call.0, "later");
+        assert_eq!(facts.terminals[0].operation.call.0, "later");
+    }
+    for id in ["early", "later"] {
+        assert_eq!(output_count(&a, id), 1);
+    }
+    let b = run(&engine, Some(a.head_request)).await;
+    assert_eq!(engine.client.requests.lock().unwrap().len(), 3);
+    let facts = facts.lock().unwrap();
+    assert_eq!(facts.settled.len(), 2);
+    assert_ne!(facts.settled[0], facts.settled[1]);
+    assert_eq!(facts.terminals[1].operation.call.0, "final");
+    assert_eq!(output_count(&b, "inspect"), 1);
+    assert_eq!(output_count(&b, "final"), 1);
 }
 
 #[tokio::test]
@@ -507,7 +543,13 @@ async fn uncertain_transfer_preserves_cleanup_obligations_and_never_infers_again
 
 #[tokio::test]
 async fn asynchronous_settlement_is_refused_before_claim_or_dispatch() {
-    let (engine, facts, store) = engine(vec![vec![call("bad", "async_reply")]], false, false);
+    for name in ["async_reply", "async_domain"] {
+        assert_async_refused(name).await;
+    }
+}
+
+async fn assert_async_refused(name: &str) {
+    let (engine, facts, store) = engine(vec![vec![call("bad", name)]], false, false);
     let (_cancel, cancelled) = watch::channel(false);
     let (_mail, inbox) = tokio::sync::mpsc::unbounded_channel::<Envelope>();
     let receipt = engine

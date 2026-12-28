@@ -33,6 +33,7 @@ impl Provider for Probe {
     fn invocation_role(&self, name: &str) -> InvocationRole {
         match name {
             "reply" => InvocationRole::Settlement,
+            "respond" => InvocationRole::SettlingDomain,
             "status" => InvocationRole::Observation,
             _ => InvocationRole::Domain,
         }
@@ -252,6 +253,16 @@ async fn claim_fences_concurrent_registration_and_preserves_successor() {
     continue_tx.send(()).unwrap();
     let (_, terminal) = claim.await.unwrap().unwrap();
     assert!(matches!(late.await, Err(JobError::RequestActivationClosed)));
+    assert!(matches!(
+        s.start(
+            a.clone(),
+            CallId("too-late".into()),
+            "respond".into(),
+            json!({})
+        )
+        .await,
+        Err(JobError::RequestActivationClosed)
+    ));
     let (b, mut brx) = probe();
     start(&s, b.clone(), "next", "domain").await;
     let next_b = next(&mut brx).await;
@@ -352,7 +363,7 @@ proptest::proptest! {
     #![proptest_config(proptest::test_runner::Config::with_cases(32))]
     #[test]
     fn generated_inventory_histories_preserve_exact_identity_and_refusal(
-        history in proptest::collection::vec((proptest::bool::ANY, 0u8..3, proptest::bool::ANY), 0..12)
+        history in proptest::collection::vec((proptest::bool::ANY, 0u8..4, proptest::bool::ANY), 0..12)
     ) {
         tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
             let s = JobScheduler::new(16).unwrap();
@@ -361,7 +372,7 @@ proptest::proptest! {
             let admission = next(&mut arx).await.invocations.unwrap();
             let mut expected = Vec::new();
             for (index, (same_activation, role, finished)) in history.into_iter().enumerate() {
-                let name = ["domain", "status", "reply"][usize::from(role)];
+                let name = ["domain", "status", "reply", "respond"][usize::from(role)];
                 let provider = if same_activation { a.clone() } else { b.clone() };
                 let id = format!("generated-{index}");
                 let operation = queued(&s, provider.clone(), &id, name, &format!("request-{}", index % 3)).await;
@@ -371,7 +382,7 @@ proptest::proptest! {
                     assert_eq!(context.operation.as_ref(), Some(&operation));
                     provider.release.lock().unwrap().get(&context.call_id).unwrap().notify_one();
                     s.wait(&operation).await.unwrap();
-                } else if same_activation && role == 0 {
+                } else if same_activation && matches!(role, 0 | 3) {
                     expected.push(operation);
                 }
             }

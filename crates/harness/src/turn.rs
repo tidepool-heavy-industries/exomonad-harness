@@ -376,7 +376,7 @@ impl InvocationAdmission {
         crate::provider::InvocationAdmissionError<E>,
     > {
         use crate::provider::{
-            InvocationAdmissionError as Error, InvocationRole, InvocationState, PendingInvocation,
+            InvocationAdmissionError as Error, InvocationState, PendingInvocation,
         };
         let jobs = self.jobs.try_lock().map_err(|_| Error::Unavailable)?;
         let own = jobs.get(&self.operation).ok_or(Error::ForeignInvocation)?;
@@ -384,7 +384,7 @@ impl InvocationAdmission {
         {
             return Err(Error::ForeignInvocation);
         }
-        if own.role != InvocationRole::Settlement {
+        if !own.role.can_settle() {
             return Err(Error::NotSettlement);
         }
         if self.activation.is_closed() {
@@ -393,8 +393,9 @@ impl InvocationAdmission {
         let mut pending = jobs
             .iter()
             .filter_map(|(operation, job)| {
-                if job.activation.as_ref() != Some(&self.activation)
-                    || job.role != InvocationRole::Domain
+                if operation == &self.operation
+                    || job.activation.as_ref() != Some(&self.activation)
+                    || !job.role.is_domain()
                 {
                     return None;
                 }
@@ -754,7 +755,7 @@ impl JobScheduler {
             if !activation.bind_scheduler(&self.owner) {
                 return Err(JobError::ForeignRequestActivation);
             }
-            if role == crate::provider::InvocationRole::Domain && activation.is_closed() {
+            if role.is_domain() && activation.is_closed() {
                 return Err(JobError::RequestActivationClosed);
             }
         }
@@ -885,7 +886,7 @@ impl JobScheduler {
                 let job = registry.get_mut(&task_operation).expect("registered job");
                 if job.output.is_some()
                     || task_cancel.is_cancelled()
-                    || (job.role == crate::provider::InvocationRole::Domain
+                    || (job.role.is_domain()
                         && job
                             .activation
                             .as_ref()

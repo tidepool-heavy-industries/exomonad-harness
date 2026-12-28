@@ -3059,7 +3059,7 @@ impl<A: Auth, P: Provider + 'static, C: ResponsesTransport> Engine<A, P, C> {
             .unwrap_or_else(|| provider.tool_scheduling(&name));
         let scheduling = provider.operation_scheduling(&name, &operation, declared)?;
         if provider.request_activation().is_some()
-            && provider.invocation_role(&name) == crate::provider::InvocationRole::Settlement
+            && provider.invocation_role(&name).can_settle()
             && scheduling != ToolScheduling::BeforeNextInference
         {
             // Native request settlement needs the completed-response context
