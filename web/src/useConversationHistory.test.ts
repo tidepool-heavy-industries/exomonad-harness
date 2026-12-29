@@ -63,13 +63,17 @@ it('reapplies a previously held latest page after the reader returns to follow m
   const fetch = vi.fn(async () => new Response(JSON.stringify({ ...firstPage, entries })))
   vi.stubGlobal('fetch', fetch)
   const view = viewport()
-  const { result } = renderHook(() => useConversationHistory({ origin, ready: true, active: true }, view))
+  const { result, rerender } = renderHook(() => useConversationHistory({ origin, ready: true, active: true }, view))
   await act(async () => { await vi.advanceTimersByTimeAsync(0) })
   entries = [entry, message]
   await act(async () => { await vi.advanceTimersByTimeAsync(2000) })
   expect(result.current.entries).toHaveLength(1)
   expect(view.notifyActivity).toHaveBeenCalled()
   view.pinned.current = true
+  view.reading = false
+  rerender()
+  expect(result.current.entries).toEqual(entries)
+  expect(fetch).toHaveBeenCalledTimes(2)
   await act(async () => { await vi.advanceTimersByTimeAsync(2000) })
   expect(fetch).toHaveBeenCalledTimes(3)
   expect(result.current.entries).toEqual(entries)
