@@ -192,3 +192,38 @@ it('keeps refused text readable but offers editing only while this worker accept
   expect(screen.getByText('Equal text')).toBeVisible()
   expect(screen.queryByRole('button', { name: 'Edit message' })).toBeNull()
 })
+
+it('keeps a newly included input visible until its history arrives, without a second pending status', async () => {
+  let deliver!: (value: Response) => void
+  const held = new Promise<Response>(resolve => { deliver = resolve })
+  vi.stubGlobal('fetch', vi.fn().mockReturnValueOnce(held))
+  const mounted = render(<App data={data} pendingCommands={[{ ...input, inputObservation: undefined }]} />)
+  expect(screen.getByLabelText('outgoing message')).toHaveTextContent('Equal text')
+  mounted.rerender(<App data={data} pendingCommands={[input]} />)
+  expect(screen.getByText('Sent · syncing history')).toBeVisible()
+  expect(screen.getAllByText('Equal text')).toHaveLength(1)
+  expect(document.querySelector('.composer-delivery')).toBeNull()
+  await act(async () => { deliver(response([entry('1', { operationId, envelopeId: envelope, target })])); await held })
+  expect(screen.queryByText('Sent · syncing history')).toBeNull()
+  expect(screen.getAllByText('Equal text')).toHaveLength(1)
+  expect(document.querySelector('[data-sequence="1"]')).toHaveTextContent('Equal text')
+})
+
+it('reconciles a published input before status by exact target, operation and known envelope', async () => {
+  const published = entry('3', { operationId, target, envelopeId: envelope })
+  const pending: BrowserCommandRecord = { ...input, authority: 'local', state: 'queued', inputObservation: undefined, envelopeId: undefined }
+  const wrongTarget = entry('1', { operationId, target: { ...target, incarnation: 'another' }, envelopeId: envelope })
+  const equalText = entry('2', { operationId: otherOperationId, target, envelopeId: envelope })
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(response([wrongTarget, equalText]))
+    .mockResolvedValueOnce(response([wrongTarget, equalText, published])))
+  const mounted = render(<App data={data} pendingCommands={[pending]} />)
+  await waitFor(() => expect(document.querySelector('[data-sequence="2"]')).not.toBeNull())
+  expect(screen.getByLabelText('outgoing message')).toBeVisible()
+  fireEvent.click(screen.getByText('Refresh conversation'))
+  await waitFor(() => expect(document.querySelector('[data-sequence="3"]')).not.toBeNull())
+  expect(screen.queryByLabelText('outgoing message')).toBeNull()
+  expect(document.querySelector('.composer-delivery')).toBeNull()
+  expect(screen.getAllByText('Equal text')).toHaveLength(3)
+  mounted.rerender(<App data={data} pendingCommands={[{ ...pending, authority: 'receipt', state: 'input_admitted', envelopeId: '44' }]} />)
+  expect(screen.getByLabelText('outgoing message')).toBeVisible()
+})

@@ -50,3 +50,24 @@ for (const width of [1280, 390]) {
     expect((await observations(request)).chatReads.some((read: { before: string | null }) => read.before !== null)).toBe(true)
   })
 }
+
+test('published input replaces the pending copy even while command status is unavailable', async ({ page, request }) => {
+  const text = 'One copy through a status outage'
+  const envelopeId = '830'
+  await openFixture(page, request, { snapshot: actorSnapshot(), chatEntries: [], receipt: 'admitted', envelopeId, statusUnavailable: true })
+  await chooseWorker(page)
+  const composer = page.getByRole('textbox', { name: /^Message / })
+  await composer.fill(text)
+  await composer.press('Control+Enter')
+  await expect.poll(async () => (await observations(request)).commands.length).toBe(1)
+  const first = (await observations(request)).commands[0]
+  await expect(page.getByLabel('outgoing message', { exact: true })).toHaveText(text)
+  const canonical = { ...message('1', text), inputOperation: { target: first.command.target, operationId: first.operation_id, envelopeId },
+    item: { type: 'message', role: 'user', content: text } }
+  await control(request, 'config', { chatEntries: [canonical] })
+  await page.getByRole('button', { name: 'Refresh conversation' }).click()
+  await expect(page.getByLabel('Conversation entries').getByText(text, { exact: true })).toBeVisible()
+  await expect(page.getByText(text, { exact: true })).toHaveCount(1)
+  await expect(page.locator('.composer-delivery')).toHaveCount(0)
+  expect((await observations(request)).commands).toHaveLength(1)
+})
