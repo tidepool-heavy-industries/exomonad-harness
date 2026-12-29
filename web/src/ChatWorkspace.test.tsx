@@ -285,3 +285,12 @@ it('refreshes immediately on selected input, inclusion and model commit, ignorin
   await act(async () => mounted.rerender(<App data={changed} pendingCommands={[{ ...input }]} />))
   expect(fetch).toHaveBeenCalledTimes(4)
 })
+
+it('clears a newly included input immediately for workers without a unified transcript', () => {
+  vi.stubGlobal('fetch', vi.fn(() => new Promise(() => {})))
+  const legacy: HarnessViewModel = { ...data, actors: data.actors?.map(actor => ({ ...actor, outputOrigin: undefined })) }
+  const mounted = render(<App data={legacy} pendingCommands={[{ ...input, inputObservation: undefined }]} />)
+  expect(screen.getByLabelText('outgoing message')).toHaveTextContent('Equal text')
+  mounted.rerender(<App data={legacy} pendingCommands={[input]} />)
+  expect(screen.queryByLabelText('outgoing message')).toBeNull()
+})

@@ -23,11 +23,11 @@ function actorControls(data: HarnessViewModel, route: RouteState, unavailable: b
   const enabled = Boolean(target && actor && acceptsDraft(actor, unavailable) && actor.run === data.hostRun && ready && submit);
   return { actor, target, enabled };
 }
-export function OutgoingInputs({ records, editable }: { records: readonly BrowserCommandRecord[]; editable: boolean }) {
+export function OutgoingInputs({ records, editable, unified }: { records: readonly BrowserCommandRecord[]; editable: boolean; unified?: boolean }) {
   const history = useContext(InputHistory)
   const pending = useRef(new Set<string>())
   const inputs = records.filter(record => record.submission.command.action === 'input' && !inHistory(history, record)
-    && (!inputIsIncluded(record) || pending.current.has(operationKey(record))))
+    && (!inputIsIncluded(record) || (unified && pending.current.has(operationKey(record)))))
   useLayoutEffect(() => {
     pending.current = new Set(inputs.filter(record => record.authority !== 'legacy').map(operationKey))
   })
