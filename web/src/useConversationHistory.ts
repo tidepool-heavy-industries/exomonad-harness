@@ -14,6 +14,7 @@ export interface ConversationHistoryOptions {
   active: boolean
   onAuthExpired?: () => void
 }
+type LatestRead = Awaited<ReturnType<typeof readUnifiedPage>>
 type HistoryViewport = Pick<ConversationViewport, 'reading' | 'pinned' | 'preserveAnchor' | 'notifyActivity' | 'clearActivity'>
 
 /** Owns retained data only. Viewport policy is supplied by the mounted chat. */
@@ -31,7 +32,7 @@ export function useConversationHistory({ origin, requestId, revision, ready, act
   const generation = useRef(0)
   const replaceLatest = useRef(false)
   const latestSequence = useRef('0')
-  const applied = useRef<{ read: Awaited<ReturnType<typeof readUnifiedPage>>; pinned: boolean }>()
+  const applied = useRef<{ read: LatestRead; requestId?: string; pinned: boolean }>()
   const identity = actorOutputKey(origin)
   function publishEntries(next: readonly UnifiedEntry[]) {
     entriesRef.current = next
@@ -40,10 +41,46 @@ export function useConversationHistory({ origin, requestId, revision, ready, act
   function updateForm(form: StoredActorForm) {
     publishEntries(mergeEntries(entriesRef.current, [{ kind: 'form', sequence: form.sequence, form }]))
   }
+  function applyLatest(read: LatestRead) {
+    applied.current = { read, requestId, pinned: pinned.current }
+    const next = read.page
+    const newest = next.entries.at(-1)?.sequence ?? '0'
+    if (latestSequence.current !== '0' && BigInt(newest) > BigInt(latestSequence.current) && !pinned.current) notifyActivity()
+    latestSequence.current = newest
+    if (!pinned.current) preserveAnchor()
+    setPage(next)
+    const current = entriesRef.current
+    const existing = new Set(current.map(entry => entry.sequence))
+    const overlap = next.entries.some(entry => existing.has(entry.sequence))
+    const newerWindow = current.length > 0 && next.entries.length > 0 && !overlap && BigInt(next.entries[0]!.sequence) > BigInt(current.at(-1)!.sequence)
+    if (newerWindow && !pinned.current && !replaceLatest.current) {
+      setWindowed(true)
+      notifyActivity()
+    } else if (replaceLatest.current || newerWindow) {
+      replaceLatest.current = false
+      const latest = new Set(next.entries.map(entry => entry.sequence))
+      publishEntries(mergeEntries(current.filter(entry => latest.has(entry.sequence)), next.entries))
+      setOlder(next.previousBefore ?? null)
+      setWindowed(false)
+    } else {
+      const incoming = !pinned.current && current.length ? next.entries.filter(entry => existing.has(entry.sequence)) : next.entries
+      const merged = mergeEntries(current, incoming)
+      const bounded = boundEntries(merged, 'latest')
+      if (bounded.trimmed) { setWindowed(true); setOlder(bounded.entries[0]!.sequence) }
+      else if (!current.length) setOlder(next.previousBefore ?? null)
+      publishEntries(bounded.entries)
+    }
+  }
   const wake = useRef<() => void>()
   useEffect(() => { wake.current?.() }, [revision])
   useEffect(() => {
-    if (!reading && pinned.current && applied.current?.pinned === false) wake.current?.()
+    const held = applied.current
+    if (!reading && pinned.current && held && !held.pinned && held.requestId === requestId) {
+      applyLatest(held.read)
+      // A retained read predates the current input status. Only visible
+      // publications can settle a bubble without a fresh page.
+      observeInputs?.()(entriesRef.current, false)
+    }
   }, [reading])
   useEffect(() => {
     if (!ready) return
@@ -73,28 +110,8 @@ export function useConversationHistory({ origin, requestId, revision, ready, act
             if (pinned.current && read.page.previousBefore !== null) observe?.(entriesRef.current, true)
             return
           }
-          applied.current = { read, pinned: pinned.current }
-          const next = read.page
-          const newest = next.entries.at(-1)?.sequence ?? '0'
-          if (latestSequence.current !== '0' && BigInt(newest) > BigInt(latestSequence.current) && !pinned.current) notifyActivity()
-          latestSequence.current = newest
-          if (!pinned.current) preserveAnchor()
-          setPage(next)
-          const current = entriesRef.current
-          const overlap = next.entries.some(entry => current.some(old => old.sequence === entry.sequence))
-          const newerWindow = current.length > 0 && next.entries.length > 0 && !overlap && BigInt(next.entries[0]!.sequence) > BigInt(current.at(-1)!.sequence)
-          if (replaceLatest.current) { replaceLatest.current = false; publishEntries(mergeEntries(current.filter(entry => next.entries.some(nextEntry => nextEntry.sequence === entry.sequence)), next.entries)); setOlder(next.previousBefore ?? null); setWindowed(false) }
-          else if (newerWindow && !pinned.current) { setWindowed(true); notifyActivity() }
-          else if (newerWindow) { publishEntries(next.entries); setOlder(next.previousBefore ?? null); setWindowed(false) }
-          else {
-            const incoming = !pinned.current && current.length ? next.entries.filter(entry => current.some(old => old.sequence === entry.sequence)) : next.entries
-            const merged = mergeEntries(current, incoming)
-            const bounded = boundEntries(merged, 'latest')
-            if (bounded.trimmed) { setWindowed(true); setOlder(bounded.entries[0]!.sequence) }
-            else if (!current.length) setOlder(next.previousBefore ?? null)
-            publishEntries(bounded.entries)
-          }
-          observe?.(entriesRef.current, pinned.current && next.previousBefore !== null)
+          applyLatest(read)
+          observe?.(entriesRef.current, pinned.current && read.page.previousBefore !== null)
         }
       } catch (error) { if (!controller.signal.aborted) setIssue(error instanceof Error ? error.message : String(error)) }
       finally {

@@ -159,7 +159,7 @@ export default function HistoryItem({ entry, listItem = true, diagnostics = true
   // The model's user role also includes memory and other injected context.
   const userRole = view?.kind === 'human'
   const input = userRole && publication?.inputOperation
-  const mine = input && localInput(history, input.operationId, publication!.sequence)
+  const mine = input && publication && localInput(history, input.operationId, publication.sequence)
   const title = mine ? 'You' : input ? 'Operator input' : view?.label ?? 'Unrecognized item · Raw data'
   const rawContent = showRaw && <MessageContent key="raw" text={raw ?? 'Raw data could not be represented as JSON.'} label={`Raw item ${entry.position}`} />
   return <MessagePresentation listItem={listItem} kind={userRole && !mine ? 'activity' : view?.kind ?? 'activity'} title={title} quietTitle={ordinaryMessage && (!userRole || !!mine)} collapsed={view?.kind === 'reasoning' && view.texts.length > 0}
