@@ -169,12 +169,12 @@ it('keeps typing and a quiet draft save inside the composer with loaded conversa
   }
 })
 
-it('joins an already rendered exact input when its authoritative inclusion status arrives later', async () => {
+it('shows one exact input before and after authoritative inclusion status arrives', async () => {
   vi.stubGlobal('fetch', vi.fn().mockResolvedValue(response([entry('1', { target, operationId, envelopeId: envelope })])))
   const local: BrowserCommandRecord = { ...input, authority: 'local', state: 'queued', envelopeId: undefined, inputObservation: undefined }
   const mounted = render(<App data={data} pendingCommands={[local]} />)
   await waitFor(() => expect(document.querySelector('[data-sequence="1"]')).not.toBeNull())
-  expect(document.querySelector(`[data-local-operation-id="${operationId}"]`)).not.toBeNull()
+  expect(document.querySelector(`[data-local-operation-id="${operationId}"]`)).toBeNull()
   mounted.rerender(<App data={data} pendingCommands={[input]} />)
   await waitFor(() => expect(document.querySelector(`[data-local-operation-id="${operationId}"]`)).toBeNull())
 })
@@ -226,4 +226,42 @@ it('reconciles a published input before status by exact target, operation and kn
   expect(screen.getAllByText('Equal text')).toHaveLength(3)
   mounted.rerender(<App data={data} pendingCommands={[{ ...pending, authority: 'receipt', state: 'input_admitted', envelopeId: '44' }]} />)
   expect(screen.getByLabelText('outgoing message')).toBeVisible()
+})
+
+it('keeps an outgoing input visible while its published row is held back from an older reading window', async () => {
+  const earlier = entry('1', { operationId: otherOperationId, target, envelopeId: '1' })
+  const previous = { ...earlier, sequence: '2', position: '2', inputOperation: null }
+  const latest = entry('3', { operationId, target, envelopeId: envelope })
+  const paged = () => Response.json({
+    origin, cutoverSequence: '0', legacyHistory: false, nextAfter: null, previousBefore: '2', entries: [previous],
+  } satisfies ChatPage)
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(paged()).mockResolvedValueOnce(response([earlier]))
+    .mockImplementation(async () => response([earlier, previous, latest])))
+  render(<App data={data} pendingCommands={[{ ...input, inputObservation: undefined }]} />)
+  fireEvent.click(await screen.findByText('Load older messages'))
+  await waitFor(() => expect(document.querySelector('[data-sequence="1"]')).not.toBeNull())
+  fireEvent.click(screen.getByText('Refresh conversation'))
+  const latestButton = await screen.findByText('New activity ↓')
+  expect(document.querySelector('[data-sequence="3"]')).toBeNull()
+  expect(screen.getByLabelText('outgoing message')).toBeVisible()
+  fireEvent.click(latestButton)
+  await waitFor(() => expect(document.querySelector('[data-sequence="3"]')).not.toBeNull())
+  expect(screen.queryByLabelText('outgoing message')).toBeNull()
+})
+
+it('does not infer that a just included input is offscreen from a page read before inclusion', async () => {
+  const previous = entry('2', { operationId: otherOperationId, target, envelopeId: '2' })
+  let deliver!: (value: Response) => void
+  const held = new Promise<Response>(resolve => { deliver = resolve })
+  vi.stubGlobal('fetch', vi.fn().mockReturnValueOnce(held).mockImplementation(() => new Promise(() => {})))
+  const mounted = render(<App data={data} pendingCommands={[{ ...input, inputObservation: undefined }]} />)
+  mounted.rerender(<App data={data} pendingCommands={[input]} />)
+  await act(async () => {
+    deliver(Response.json({
+      origin, cutoverSequence: '0', legacyHistory: false, nextAfter: null, previousBefore: '2', entries: [previous],
+    } satisfies ChatPage))
+    await held
+  })
+  await screen.findByText('Load older messages')
+  expect(screen.getByText('Sent · syncing history')).toBeVisible()
 })
