@@ -28,8 +28,18 @@ for (const gap of [0, 5]) {
     await expect(reply).not.toBeAttached()
     await expect.poll(() => remaining(page)).toBe(300)
 
+    // The held reply can change the height as soon as following resumes.
+    // Measure where the wheel landed before that render moves the bottom.
+    const landing = await conversation(page).evaluateHandle(el => {
+      const result = { gap: -1 }
+      el.addEventListener('scroll', () => {
+        result.gap = el.scrollHeight - el.clientHeight - el.scrollTop
+      }, { once: true, capture: true })
+      return result
+    })
     await page.mouse.wheel(0, 300 - gap)
-    await expect.poll(() => remaining(page)).toBe(gap)
+    await expect.poll(() => landing.evaluate(result => result.gap)).toBe(gap)
+    await landing.dispose()
     await expect(activity).not.toBeAttached()
     await expect(reply).toBeInViewport()
     await expect.poll(() => remaining(page)).toBe(0)
