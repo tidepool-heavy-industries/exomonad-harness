@@ -74,3 +74,46 @@ it('reapplies a previously held latest page after the reader returns to follow m
   expect(fetch).toHaveBeenCalledTimes(3)
   expect(result.current.entries).toEqual(entries)
 })
+
+it('backs off idle reads, catches missed events and wakes immediately for revisions', async () => {
+  vi.useFakeTimers()
+  let entries: unknown[] = [entry]
+  const fetch = vi.fn(async () => Response.json({ ...firstPage, entries }))
+  vi.stubGlobal('fetch', fetch)
+  const view = viewport()
+  view.pinned.current = true
+  const { result, rerender } = renderHook(revision =>
+    useConversationHistory({ origin, ready: true, active: true, revision }, view), { initialProps: '1' })
+  await act(async () => { await vi.advanceTimersByTimeAsync(60_000) })
+  // Initial, two quick checks, then 4s, 8s, 16s. No event announces the next message.
+  expect(fetch).toHaveBeenCalledTimes(6)
+  entries = [entry, message]
+  await act(async () => { await vi.advanceTimersByTimeAsync(2_000) })
+  expect(result.current.entries).toEqual(entries)
+  await act(async () => { await vi.advanceTimersByTimeAsync(2_000) })
+  expect(fetch).toHaveBeenCalledTimes(8)
+  rerender('2')
+  expect(fetch).toHaveBeenCalledTimes(9)
+})
+
+it('coalesces revisions during a read and cancels the previous head when authority changes', async () => {
+  let deliver!: (value: Response) => void
+  const held = new Promise<Response>(resolve => { deliver = resolve })
+  const fetch = vi.fn((_input: unknown, _options: RequestInit) => new Promise<Response>(() => {}))
+    .mockReturnValueOnce(held)
+  vi.stubGlobal('fetch', fetch)
+  const view = viewport()
+  const { rerender } = renderHook(({ revision, requestId }) =>
+    useConversationHistory({ origin, ready: true, active: true, revision, requestId }, view),
+    { initialProps: { revision: '1', requestId: 'initial' } })
+  rerender({ revision: '2', requestId: 'initial' })
+  rerender({ revision: '3', requestId: 'initial' })
+  expect(fetch).toHaveBeenCalledTimes(1)
+  await act(async () => { deliver(Response.json(firstPage)); await held })
+  expect(fetch).toHaveBeenCalledTimes(2)
+  const signal = fetch.mock.calls[1]![1].signal!
+  expect(signal.aborted).toBe(false)
+  rerender({ revision: '4', requestId: 'replacement' })
+  expect(signal.aborted).toBe(true)
+  expect(fetch).toHaveBeenCalledTimes(3)
+})

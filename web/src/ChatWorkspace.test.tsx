@@ -265,3 +265,23 @@ it('does not infer that a just included input is offscreen from a page read befo
   await screen.findByText('Load older messages')
   expect(screen.getByText('Sent · syncing history')).toBeVisible()
 })
+
+it('refreshes immediately on selected input, inclusion and model commit, ignoring unrelated revisions', async () => {
+  const fetch = vi.fn(async () => response([]))
+  vi.stubGlobal('fetch', fetch)
+  const mounted = render(<App data={data} />)
+  const revision = { origin: { kind: 'embedded' as const, ...target }, requestId: 'head', version: '2' }
+  const unrelated = { ...revision, origin: { ...revision.origin, incarnation: 'another' } }
+  await act(async () => mounted.rerender(<App data={{ ...data, historyRevisions: [unrelated] }} />))
+  expect(fetch).toHaveBeenCalledTimes(1)
+  const changed = { ...data, historyRevisions: [unrelated, revision] }
+  await act(async () => mounted.rerender(<App data={changed} />))
+  expect(fetch).toHaveBeenCalledTimes(2)
+  const sending: BrowserCommandRecord = { ...input, authority: 'local', state: 'queued', inputObservation: undefined }
+  await act(async () => mounted.rerender(<App data={changed} pendingCommands={[sending]} />))
+  expect(fetch).toHaveBeenCalledTimes(3)
+  await act(async () => mounted.rerender(<App data={changed} pendingCommands={[input]} />))
+  expect(fetch).toHaveBeenCalledTimes(4)
+  await act(async () => mounted.rerender(<App data={changed} pendingCommands={[{ ...input }]} />))
+  expect(fetch).toHaveBeenCalledTimes(4)
+})
