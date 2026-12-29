@@ -102,3 +102,26 @@ function message(sequence: string, inputOperation: Extract<ChatEntry, { kind: 'm
   return { sequence, kind: 'message', requestId: 'request-worker-1', position: sequence, hash: 'a'.repeat(64), tool: null, providerItemId: null, inputOperation,
     item: { type: 'message', role: 'user', content: text } }
 }
+
+test('only a matching browser submission is labeled You, even with identical user-role messages', async ({ page, request }) => {
+  const text = 'Same text from three sources'
+  const note = message('1', null, text)
+  const other = message('2', { target, operationId: '22222222-2222-4222-8222-222222222222', envelopeId: '20' }, text)
+  await openFixture(page, request, { receipt: 'admitted', snapshot: actorSnapshot(), chatEntries: [note, other] })
+  await chooseWorker(page)
+  const list = page.getByRole('list', { name: 'Conversation entries' })
+  await expect(list.getByRole('heading', { name: 'You', exact: true })).toHaveCount(0)
+  await expect(list.locator('[data-sequence="1"]')).toContainText('Input · source unknown')
+  await expect(list.locator('[data-sequence="2"]')).toContainText('Operator input')
+  const input = page.getByRole('textbox', { name: /^Message / })
+  await input.fill(text)
+  await input.press('Control+Enter')
+  await expect.poll(async () => (await observations(request)).commands.length).toBe(1)
+  const sent = (await observations(request)).commands[0]
+  const mine = message('3', { target, operationId: sent.operation_id, envelopeId: '1' }, text)
+  await control(request, 'config', { chatEntries: [note, other, mine] })
+  await page.getByRole('button', { name: 'Refresh conversation' }).click()
+  await expect(list.getByRole('heading', { name: 'You', exact: true })).toHaveCount(1)
+  await expect(list.locator('[data-sequence="3"]')).toContainText('You')
+  await expect(page.getByText(text, { exact: true })).toHaveCount(3)
+})
