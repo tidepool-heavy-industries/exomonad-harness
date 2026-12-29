@@ -130,48 +130,65 @@ describe('unified conversation pages', () => {
     expect(screen.getByRole('button', { name: 'Collapse Result 3' })).toHaveAttribute('aria-expanded', 'true')
     height.mockRestore(); scroll.mockRestore()
   })
-  it('moves only the receipt-linked duplicate display inside cell details', async () => {
+  it.each([
+    ['plain', true], ['binding', true], ['repeated', true], ['warning only', false], ['pruned', false],
+    ['ambiguous output', false], ['duplicate claim', false], ['rich', false], ['unavailable', false],
+    ['expansion', false], ['rejected', false], ['wrong execution', false], ['wrong text', false], ['substring', false],
+  ] as const)('moves only receipt-linked duplicate displays inside cell details (%s)', async (scenario, fold) => {
     const modelOrigin = { kind: 'embedded' as const, run: 'r', actor: '/worker', incarnation: 'one' }
     const hash = 'a'.repeat(64)
     const operation = { origin: modelOrigin, request: 'cell-request', call: 'cell' }
     const tool = { operation, invocation: { request: operation.request, position: '0', hash } }
     const message = { kind: 'message', requestId: operation.request, hash, position: '0', providerItemId: null, inputOperation: null, tool }
     const call = { ...message, sequence: '1', item: { type: 'custom_tool_call', name: 'haskell', call_id: 'cell', input: 'display (2 + 2)' } }
-    const execution = { kind: 'notebook', execution: 'exact-execution', inputUnitIndex: '0', effectOrdinal: '1' }
-    function display(sequence: string, text: string, displaySlot: string, expansions: [string, string][] = []) {
-      return { kind: 'output', sequence, output: { reference: { origin, sequence }, emission: {
-        origin, id: { displaySlot, pageOrdinal: '0' }, execution, conversation: modelOrigin, page: { text, unavailable: false, expansions },
+    const multiple = scenario === 'repeated' || scenario === 'ambiguous output'
+    const bindings = scenario === 'binding' ? ['x'] : []
+    const output = scenario === 'warning only' ? '' : scenario === 'repeated' || scenario === 'duplicate claim' ? '4\n4'
+      : scenario === 'substring' ? '14' : '4'
+    const warnings = scenario === 'warning only' ? ['4'] : []
+    function display(sequence: number) {
+      const execution = { kind: 'notebook', execution: 'exact-execution', inputUnitIndex: '0', effectOrdinal: String(sequence) }
+      const page = { text: scenario === 'wrong text' ? 'other value' : '4', unavailable: scenario === 'unavailable',
+        expansions: scenario === 'expansion' ? [['11', 'more']] : [], view: scenario === 'rich' ? { kind: 'text', text: 'Rich detail' } : undefined }
+      return { kind: 'output', sequence: String(sequence), output: { reference: { origin, sequence: String(sequence) }, emission: {
+        origin, id: { displaySlot: String(sequence), pageOrdinal: '0' }, execution, conversation: modelOrigin, page,
       } } }
     }
-    function evidence(sequence: number, slot: number, text: string, disposition = 'committed') {
-      const identity = [3, 1, slot]
+    function evidence(sequence: number) {
+      const identity = [3, 1, sequence]
       const output = { run: 'r', sequence }
-      return { disposition, id: { execution: execution.execution, inputUnitIndex: 0, effectOrdinal: 1 },
-        display: { identity, output, text },
+      return { disposition: scenario === 'rejected' ? 'rejected' : 'committed',
+        id: { execution: scenario === 'wrong execution' ? 'wrong' : 'exact-execution', inputUnitIndex: 0, effectOrdinal: sequence },
+        display: { identity, output, text: '4' },
         displayPublication: { status: 'published', output, publication: { display: identity, pageOrdinal: 0 } } }
     }
+    const operations = [evidence(2)]
+    if (multiple) operations.push(evidence(3))
+    if (scenario === 'duplicate claim') operations.push(evidence(2))
     const canonical = { nativeResult: { version: 1, kind: 'workbench', presentation: 'notebook_v1',
       operation: { origin: modelOrigin, request_id: operation.request, call_id: 'cell' },
-      body: { status: 'committed', publication: { status: 'published', bindings: [] }, items: [
-        { status: 'committed', operations: [evidence(2, 21, '4'), evidence(4, 23, 'unique value'), evidence(5, 24, '4'), evidence(6, 25, '4', 'rejected'),
-          { ...evidence(7, 26, '4'), id: { execution: 'wrong-execution', inputUnitIndex: 0, effectOrdinal: 1 } }] },
-        { status: 'committed', afterTool: { annotation: { kind: 'pruned' } }, operations: [evidence(8, 27, '4')] },
+      body: { status: 'committed', publication: { status: 'published', bindings }, items: [
+        { index: 0, status: 'committed', presentation: { status: 'notebook', output }, operations, warnings,
+          afterTool: scenario === 'pruned' ? { annotation: { kind: 'pruned' } } : undefined },
       ] },
     } }
-    const modelItem = { type: 'custom_tool_call_output', call_id: 'cell', output: '4' }
+    const modelItem = { type: 'custom_tool_call_output', call_id: 'cell', output: scenario === 'binding' ? 'Published x\n4' : output || '4' }
     const result = { ...message, sequence: '9', item: { ...modelItem, output: JSON.stringify(canonical) }, modelItem }
-    const entries = [call, display('2', '4', '21'), display('3', '4', '22'), display('4', 'unique value', '23'),
-      display('5', '4', '24', [['11', 'more']]), display('6', '4', '25'), display('7', '4', '26'), display('8', '4', '27'), result]
+    const entries = [call, display(2), display(3), result]
     vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({
       origin, entries, cutoverSequence: '0', legacyHistory: false, nextAfter: null, previousBefore: null,
     }))))
     const { container } = render(<UnifiedChat origin={origin} modelOrigin={modelOrigin} ready active={false} />)
     const cell = await screen.findByRole('region', { name: 'haskell tool call' })
-    expect(cell).toHaveTextContent('4')
+    expect(screen.getByLabelText('Result 9').textContent).toBe(modelItem.output)
+    expect(screen.queryAllByRole('heading', { name: 'Displayed values' })).toHaveLength(!fold ? 2 : multiple ? 0 : 1)
+    if (scenario === 'rich') expect(screen.getAllByText('Rich detail')).toHaveLength(2)
+    if (scenario === 'expansion') expect(screen.getAllByRole('button', { name: 'Show more' })).toHaveLength(2)
+    if (!fold) {
+      expect(container.querySelector('[data-sequence="2"]')).toBeVisible()
+      return
+    }
     expect(container.querySelector('[data-sequence="2"]')).toBeNull()
-    expect(screen.getAllByRole('heading', { name: 'Displayed values' })).toHaveLength(6)
-    expect(screen.getByText('unique value')).toBeVisible()
-    expect(screen.getByRole('button', { name: 'Show more' })).toBeVisible()
     const details = screen.getByText('Cell details').closest('details')!
     expect(details).not.toHaveAttribute('open')
     details.open = true

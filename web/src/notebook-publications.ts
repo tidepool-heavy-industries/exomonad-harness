@@ -40,10 +40,14 @@ function notebookReceipt(entry: MessageEntry) {
     || origin.actor !== operation.origin.actor || origin.incarnation !== operation.origin.incarnation
     || body?.status !== 'committed' || record(body.publication)?.status !== 'published'
     || !Array.isArray(body.items)) return
-  return { items: body.items as unknown[], text: model.output, origin: operation.origin }
+  const bindings = record(body.publication)?.bindings
+  if (!Array.isArray(bindings)) return
+  return { items: body.items as unknown[], text: model.output, hasBindings: !!bindings.length, origin: operation.origin }
 }
 
-function duplicateDisplay(receipt: NonNullable<ReturnType<typeof notebookReceipt>>, value: unknown, outputs: ReadonlyMap<string, DisplayRow>) {
+type NotebookReceipt = NonNullable<ReturnType<typeof notebookReceipt>>
+
+function duplicateDisplay(receipt: NotebookReceipt, value: unknown, outputs: ReadonlyMap<string, DisplayRow>) {
   const effect = record(value)
   const display = record(effect?.display)
   const publication = record(effect?.displayPublication)
@@ -69,9 +73,38 @@ function duplicateDisplay(receipt: NonNullable<ReturnType<typeof notebookReceipt
     || !identityMatches(display?.identity, origin.nativeActor, origin.incarnation, id.displaySlot)
     || id.pageOrdinal !== decimal(issued?.pageOrdinal)) return
 
-  // Identity establishes the join. Equality then proves that moving the
-  // plain page does not remove any content from the main conversation.
-  if (!page.view && !page.unavailable && !page.expansions.length && page.text === display?.text && page.text === receipt.text) return row
+  if (!page.view && !page.unavailable && !page.expansions.length && page.text === display?.text && page.text) return row
+}
+
+// Notebook v1 places one binding line before the ordered item outputs and
+// warnings. Check the complete content without searching for a value inside
+// prose, a warning, or another item's output. The certified result stays intact.
+function presentedDisplays(receipt: NotebookReceipt) {
+  const blocks: string[] = []
+  const effects: unknown[] = []
+  for (const [index, value] of receipt.items.entries()) {
+    const item = record(value)
+    const annotation = record(record(item?.afterTool)?.annotation)
+    const presentation = record(item?.presentation)
+    const warnings = item?.warnings ?? []
+    const operations = item?.operations ?? []
+    if (item?.status !== 'committed' || item.index !== index || annotation?.kind === 'pruned'
+      || presentation?.status !== 'notebook' || typeof presentation.output !== 'string'
+      || !Array.isArray(warnings) || !warnings.every(warning => typeof warning === 'string')
+      || !Array.isArray(operations)) return []
+    if (presentation.output) blocks.push(presentation.output)
+    blocks.push(...warnings)
+    const displays = operations.filter(effect => record(effect)?.display !== undefined)
+    if (displays.length && displays.every(effect => {
+      const text = record(record(effect)?.display)?.text
+      return record(record(effect)?.id)?.inputUnitIndex === index && typeof text === 'string' && text.length > 0
+    }) && displays.map(effect => record(record(effect)?.display)?.text).join('\n') === presentation.output) {
+      effects.push(...displays)
+    }
+  }
+  const start = receipt.hasBindings ? receipt.text.indexOf('\n') + 1 : 0
+  if (receipt.hasBindings && start === 0) return []
+  return receipt.text.slice(start) === blocks.join('\n') ? effects : []
 }
 
 /** Keep exact, fully duplicated notebook publications under their cell's evidence. */
@@ -85,25 +118,26 @@ export function notebookPublications(rows: readonly TimelineRow[]) {
   const cellByPublication = new Map<string, string>()
   const byCell = new Map<string, DisplayRow[]>()
   if (!outputs.size) return { cellByPublication, byCell }
+  // Competing claims cannot establish a unique owner for a publication.
+  const claims = new Map<string, { owner: string; row: DisplayRow } | undefined>()
   for (const cell of rows) {
     if (cell.kind !== 'activity' || !isNotebookActivity(cell)) continue
     for (const result of cell.results) {
       const receipt = notebookReceipt(result.entry)
       if (!receipt) continue
-      for (const value of receipt.items) {
-        const item = record(value)
-        const annotation = record(record(item?.afterTool)?.annotation)
-        if (item?.status !== 'committed' || annotation?.kind === 'pruned' || !Array.isArray(item.operations)) continue
-        for (const effect of item.operations as unknown[]) {
-          const row = duplicateDisplay(receipt, effect, outputs)
-          if (!row || cellByPublication.has(row.key)) continue
-          cellByPublication.set(row.key, cell.key)
-          const publications = byCell.get(cell.key)
-          if (publications) publications.push(row)
-          else byCell.set(cell.key, [row])
-        }
+      for (const effect of presentedDisplays(receipt)) {
+        const row = duplicateDisplay(receipt, effect, outputs)
+        if (row) claims.set(row.key, claims.has(row.key) ? undefined : { owner: cell.key, row })
       }
     }
+  }
+  for (const claim of claims.values()) {
+    if (!claim) continue
+    const { owner, row } = claim
+    cellByPublication.set(row.key, owner)
+    const publications = byCell.get(owner)
+    if (publications) publications.push(row)
+    else byCell.set(owner, [row])
   }
   return { cellByPublication, byCell }
 }
