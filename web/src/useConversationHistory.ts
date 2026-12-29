@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from 'react'
+import { ObserveInputPage } from './chat-inputs'
+import { useContext, useEffect, useRef, useState } from 'react'
 import { actorOutputKey, type ActorOutputOrigin } from './actor-output'
 import type { StoredActorForm } from './form-model'
 import { mergeEntries, boundEntries } from './chat-timeline'
@@ -17,6 +18,7 @@ type HistoryViewport = Pick<ConversationViewport, 'pinned' | 'preserveAnchor' | 
 
 /** Owns retained data only. Viewport policy is supplied by the mounted chat. */
 export function useConversationHistory({ origin, requestId, revision, ready, active, onAuthExpired }: ConversationHistoryOptions, { pinned, preserveAnchor, notifyActivity, clearActivity }: HistoryViewport) {
+  const observeInputs = useContext(ObserveInputPage)
   const [page, setPage] = useState<UnifiedPage>()
   const [entries, setEntries] = useState<readonly UnifiedEntry[]>([])
   const entriesRef = useRef(entries)
@@ -51,6 +53,7 @@ export function useConversationHistory({ origin, requestId, revision, ready, act
         const read = await readUnifiedPage(origin, requestId, undefined, controller.signal, onAuthExpired, previous?.read)
         if (!controller.signal.aborted && currentGeneration === generation.current) {
           setIssue('')
+          observeInputs?.(read.page, true)
           // A reader who resumes following may need rows held back when the
           // identical page last arrived. An unpinned reader already has their slice.
           if (read === previous?.read && (!pinned.current || previous.pinned) && !replaceLatest.current) return
@@ -81,7 +84,7 @@ export function useConversationHistory({ origin, requestId, revision, ready, act
     }
     void load()
     return () => { controller.abort(); controllerOlder.current?.abort(); clearTimeout(timer) }
-  }, [identity, requestId, revision, ready, active, attempt, onAuthExpired])
+  }, [identity, requestId, revision, ready, active, attempt, onAuthExpired, observeInputs])
   async function loadOlder() {
     if (older === null || loadingOlder || !ready) return
     const controller = new AbortController()
@@ -92,6 +95,7 @@ export function useConversationHistory({ origin, requestId, revision, ready, act
     try {
       const { page: next } = await readUnifiedPage(origin, requestId, cursor, controller.signal, onAuthExpired)
       if (controller.signal.aborted || currentGeneration !== generation.current) return
+      observeInputs?.(next, false)
       pinned.current = false
       preserveAnchor()
       const merged = mergeEntries(entriesRef.current, next.entries)

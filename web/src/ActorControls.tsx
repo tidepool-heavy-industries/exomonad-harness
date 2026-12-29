@@ -1,4 +1,5 @@
-import { useLayoutEffect, useMemo, useRef, useState, type FormEvent } from 'react'
+import { InputHistory, inHistory } from './chat-inputs'
+import { useContext, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import RecoveryControls from './RecoveryControls'
 import { InputDeliveryActions } from './InputDeliveryActions'
 import { continuationRefusal, currentRecoveryBlock } from './recovery'
@@ -23,11 +24,17 @@ function actorControls(data: HarnessViewModel, route: RouteState, unavailable: b
   return { actor, target, enabled };
 }
 export function OutgoingInputs({ records, editable }: { records: readonly BrowserCommandRecord[]; editable: boolean }) {
-  const inputs = records.filter(record => record.submission.command.action === 'input' && !inputIsIncluded(record));
+  const history = useContext(InputHistory)
+  const pending = useRef(new Set<string>())
+  const inputs = records.filter(record => record.submission.command.action === 'input' && !inHistory(history, record)
+    && (!inputIsIncluded(record) || pending.current.has(operationKey(record))))
+  useLayoutEffect(() => {
+    pending.current = new Set(inputs.filter(record => record.authority !== 'legacy').map(operationKey))
+  })
   return inputs.length ? <section className="outgoing-inputs" aria-label="Outgoing messages"><div role="list">
     {inputs.map(record => <div key={operationKey(record)} data-conversation-row={operationKey(record)} data-local-operation-id={record.submission.operation_id}>
       <MessagePresentation kind="human" title="You" quietTitle
-        status={<span className={inputWasRefused(record) ? 'message-delivery-error' : undefined}>{inputStatus(record)}</span>} details={<>
+        status={<span className={inputWasRefused(record) ? 'message-delivery-error' : undefined}>{inputIsIncluded(record) ? 'Sent · syncing history' : inputStatus(record)}</span>} details={<>
         <p className="mono">Operation {record.submission.operation_id} · envelope {record.envelopeId ?? 'unobserved'}</p>
         <p className="mono">{record.submission.command.target.actor} · run {record.hostRun} · incarnation {record.submission.command.target.incarnation}</p>
         <p>Socket send: {record.send ?? 'unknown'}</p>
@@ -83,6 +90,7 @@ export function ActorComposer({ data, route, unavailable, ready, onHostCommand, 
     if (target && actor?.activeRound) send({ action: 'interrupt', target, expected_round: actor.activeRound });
   };
   const [feedback, setFeedback] = useState<{ text: string; operationId?: string; refused?: boolean }>();
+  const history = useContext(InputHistory)
   const latestInput = useMemo(() => targetKey === undefined ? undefined
     : operations.filter(record => record.submission.command.action === 'input'
       && actorIdentityKey(record.submission.command.target) === targetKey).at(-1), [operations, targetKey]);
@@ -142,7 +150,7 @@ export function ActorComposer({ data, route, unavailable, ready, onHostCommand, 
         <button className="composer-send" type="submit" disabled={!enabled || !draft.text.trim()} aria-label="Send input" aria-keyshortcuts="Control+Enter Meta+Enter" title="Send (Ctrl/Cmd+Enter)"><span>Send</span><ComposerIcon name="send" /></button>
       </div>
     </form>
-    {latestInput && !inputIsIncluded(latestInput) && <p className="composer-delivery" role="status" data-input-state={latestInput.state} data-input-authority={latestInput.authority} data-input-operation-id={latestInput.submission.operation_id} data-input-observation={latestInput.inputObservation?.state}>{inputStatus(latestInput)}</p>}
+    {latestInput && !inputIsIncluded(latestInput) && !inHistory(history, latestInput) && <p className="composer-delivery" role="status" data-input-state={latestInput.state} data-input-authority={latestInput.authority} data-input-operation-id={latestInput.submission.operation_id} data-input-observation={latestInput.inputObservation?.state}>{inputStatus(latestInput)}</p>}
     {draft.error && <p className="composer-feedback error" role="status">{draft.error}</p>}
     {feedback && !feedbackAlreadyReported && <p className={`composer-feedback${feedback.refused ? ' error' : ''}`} role="status">{feedback.text}</p>}
   </section>;

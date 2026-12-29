@@ -1,3 +1,4 @@
+import { ChatInputs } from './chat-inputs'
 import CommandView from './CommandView'
 import { Empty } from './view-controls'
 import { acceptsDraft, ActorComposer, ActorControlPanel, OutgoingInputs } from './ActorControls'
@@ -270,9 +271,9 @@ export default function App({ sessionBar, data, onHostCommand, onDemoCommand, on
         {route.screen === 'tree' && (embedded ? <ActiveWorkerTree data={data} route={route} navigate={navigate} /> : <ConversationTreeView {...{ actors, conversations, link, inspect, route, setPage, setActorPage }} />)}
         {route.screen === 'timeline' && timeline}
         {showInbox && <InboxView {...{ inbox, endpoints, endpointNodes, endpointActors, link, route, navigate, setPage }} />}
-        {showChat && <WorkerChat data={data} route={route} transportPhase={transportPhase} issue={issue} onAuthExpired={onAuthExpired}
+        {showChat && <ChatInputs key={selectedIdentity} records={selectedCommands}><WorkerChat data={data} route={route} transportPhase={transportPhase} issue={issue} onAuthExpired={onAuthExpired}
           outgoing={<OutgoingInputs records={selectedCommands} editable={acceptsDraft(resolved.actor, Boolean(issue || resolved.missing))} />}
-          composer={<ActorComposer onRetry={onRetry} key={selectedIdentity ?? 'none'} data={data} route={route} unavailable={Boolean(issue || resolved.missing)} ready={transportPhase === 'ready'} onHostCommand={onHostCommand} operations={selectedCommands} />} />}
+          composer={<ActorComposer onRetry={onRetry} key={selectedIdentity ?? 'none'} data={data} route={route} unavailable={Boolean(issue || resolved.missing)} ready={transportPhase === 'ready'} onHostCommand={onHostCommand} operations={selectedCommands} />} /></ChatInputs>}
         {showDemo && <CommandView {...{ onDemoCommand, transportPhase, demoFeedback, acceptedCommandIds, commandIds, timeline }} />}
       </>}{route.requestId && <NodeWindow requestId={route.requestId} conversationId={inspected?.nodeId} hostRun={data.hostRun} refreshKey={inspected?.historyRefreshKey} onAuthExpired={onAuthExpired} onClose={closeInspector} />}
     </main>
