@@ -298,5 +298,5 @@ test('one named tool with its adjacent result keeps opaque publications in excha
   await expect(page.getByText(/Sequence 5 · exchange claimant/)).toBeVisible()
   await activity.getByText('Tool evidence', { exact: true }).click()
   await activity.getByRole('button', { name: 'Show raw result item' }).click()
-  await expect(activity.getByLabel('Raw result item')).toContainText('Found two records')
+  await expect(activity.getByLabel('Raw result item', { exact: true })).toContainText('Found two records')
 })
