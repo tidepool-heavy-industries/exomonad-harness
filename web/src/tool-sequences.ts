@@ -22,11 +22,16 @@ export function isNotebookActivity(row: TimelineRow): boolean {
 /** Disclosures change presentation only; original row and operation identities stay intact. */
 export function groupToolSequences(rows: readonly TimelineRow[]): ConversationGroup[] {
   const groups: ConversationGroup[] = []
-  const inlineCells = new Set(rows.filter(isNotebookActivity).map(row => row.key))
+  const inlineCells = new Set<string>()
+  for (const [index, row] of rows.entries()) {
+    // A non-notebook call can absorb its result marker only if every
+    // attached publication immediately follows it, in result order.
+    if (isNotebookActivity(row) || row.kind === 'activity' && row.results.length
+      && row.results.every((result, offset) => rows[index + offset + 1]?.key === result.key)) inlineCells.add(row.key)
+  }
   let tools: TimelineRow[] | undefined
   for (const row of rows) {
-    // A notebook renders its exact result publications as nested rows with their
-    // own keys. Orphan results still have an independent chronological entry.
+    // Inline results retain their own timeline keys beneath the call.
     if (row.kind === 'result' && row.invocationKey && inlineCells.has(row.invocationKey)) continue
     if (isToolRow(row) && !inlineCells.has(row.key)) {
       if (!tools) {

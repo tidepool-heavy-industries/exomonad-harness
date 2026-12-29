@@ -1,5 +1,6 @@
 import { memo, useCallback, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react'
 import { actorOutputKey, type ActorOutputOrigin } from './actor-output'
+import { opaqueReasoning } from './HistoryItem'
 import MountedForm from './MountedForm'
 import { originKey, type LiveOutput, type OutputOrigin } from './live-output'
 import { projectTimeline, reuseTimelineRow, type TimelineRow } from './chat-timeline'
@@ -54,7 +55,7 @@ function UnifiedChatView({ viewportRef, contentRef, viewportKey, origin, request
   const scopedOutput = useMemo(() => modelId ? liveOutput.filter(item => originKey(item.origin) === modelId) : noOutput, [liveOutput, modelId])
   const jobIndex = useMemo(() => indexToolJobs(jobs, modelOrigin), [jobs, modelId])
   const pagedRequests = older !== null ? requests : undefined
-  const { rows, groups, rowIndex, memories, finals, publications } = useMemo(() => {
+  const { rows, groups, rowIndex, memories, finals, publications, opaque } = useMemo(() => {
     const projected = projectTimeline(origin, entries, scopedOutput, modelOrigin, pagedRequests)
     // Window eviction cannot revoke an exact publication already rendered here.
     const finals = new Set([...observedFinals.current].filter(key => projected.previewKeys.has(key)))
@@ -64,10 +65,15 @@ function UnifiedChatView({ viewportRef, contentRef, viewportKey, origin, request
     const rowIndex = new Map(rows.map(row => [row.key, row]))
     const memories = new Map(rows.map(row => [row.key, rowMemory.current.get(row.key) ?? new Map<string, boolean>()]))
     const publications = notebookPublications(rows)
-    const groups = groupToolSequences(rows.filter(row => !publications.cellByPublication.has(row.key))).map(group => group.kind === 'row'
+    const opaque = new Map<string, Extract<UnifiedEntry, { kind: 'message' }>>()
+    for (const row of rows) {
+      if (row.kind === 'entry' && row.entry.kind === 'message' && opaqueReasoning(row.entry)) opaque.set(row.key, row.entry)
+    }
+    const visible = rows.filter(row => !publications.cellByPublication.has(row.key) && !opaque.has(row.key))
+    const groups = groupToolSequences(visible).map(group => group.kind === 'row'
       ? group
       : { ...group, memories: group.rows.map(row => memories.get(row.key)!) })
-    return { rows, groups, rowIndex, memories, finals, publications }
+    return { rows, groups, rowIndex, memories, finals, publications, opaque }
   }, [entries, scopedOutput, outputOriginId, modelId, pagedRequests])
   useLayoutEffect(() => {
     committedRows.current = rowIndex
@@ -107,14 +113,14 @@ function UnifiedChatView({ viewportRef, contentRef, viewportKey, origin, request
     return [...(requests?.values() ?? [])].filter(item => item.state === 'failed' && requestIds.has(item.id))
   }, [requests, entries])
   const restoringCell = viewport.restoringKey ? publications.cellByPublication.get(viewport.restoringKey) : undefined
-  const renderRow = useCallback((row: TimelineRow) => {
+  const renderRow = useCallback((row: TimelineRow, inline = false) => {
     const request = row.kind === 'live' ? row.live[0]?.requestId : row.entry.kind === 'message' ? row.entry.requestId : undefined
     const exchange = request ? requests?.get(request) : undefined
     const matchedJobs = row.kind === 'activity' ? toolJobs(jobIndex, row.entry.tool?.operation) : undefined
-    return <TimelineItem key={row.key} row={row} memory={memories.get(row.key)!} origin={origin} ready={ready} active={active}
+    return <TimelineItem key={row.key} row={row} inline={inline} memory={memories.get(row.key)!} origin={origin} ready={ready} active={active}
       exchange={exchange} jobs={matchedJobs} publications={publications.byCell.get(row.key)} revealDetails={restoringCell === row.key} onRevealActivity={setJumpTarget} onAuthExpired={onAuthExpired} onExpanded={refreshHistory} updateForm={updateForm} />
   }, [memories, outputOriginId, ready, active, requests, jobIndex, onAuthExpired, refreshHistory, updateForm, publications, restoringCell])
-  const groupElements = useMemo(() => groups.map(group => group.kind === 'row' ? renderRow(group.row)
+  const groupElements = useMemo(() => groups.map(group => group.kind === 'row' ? renderRow(group.row, true)
     : <div role="listitem" key={group.key} data-timeline-key={group.key} className="tool-sequence-row"><ToolSequence memories={group.memories}
       reveal={group.rows.some(row => row.key === jumpTarget || row.key === viewport.restoringKey)}
       streamingActive={ready && active} rows={group.rows} renderRow={renderRow} requests={requests} jobIndex={jobIndex} /></div>),
@@ -137,6 +143,9 @@ function UnifiedChatView({ viewportRef, contentRef, viewportKey, origin, request
       <p className="meta">Older messages use retained request order. Their order relative to displays and forms is unavailable before sequence {page.cutoverSequence}.</p>
       {legacy}
     </PresentationDetails>}
+    {opaque.size > 0 && <PresentationDetails memoryKey="exchange-details" className="timeline-metadata" summary="Exchange details" lazy>
+      {[...opaque].map(([key, entry]) => <p key={key}>Sequence {entry.sequence} · exchange {entry.requestId} · position {entry.position} · No readable reasoning</p>)}
+    </PresentationDetails>}
     {failedRequests.map(item => <div className="error" role="alert" key={item.id}><strong>Response interrupted</strong><details><summary>Response details</summary><p>{item.detail ?? 'The model request failed.'}</p>{item.id}</details></div>)}
     <div className="unified-entries" role="list" aria-label="Conversation entries">{groupElements}</div>
     {(windowed || viewport.positionUnavailable) && <div className="history-controls">
@@ -152,6 +161,7 @@ function UnifiedChatView({ viewportRef, contentRef, viewportKey, origin, request
 
 interface ItemProps {
   row: TimelineRow
+  inline: boolean
   memory: Map<string, boolean>
   origin: ActorOutputOrigin
   ready: boolean
@@ -166,14 +176,14 @@ interface ItemProps {
   updateForm: ReturnType<typeof useConversationHistory>['updateForm']
 }
 
-const TimelineItem = memo(function TimelineItem({ row, memory, origin, ready, active, exchange, jobs, publications, revealDetails, onRevealActivity, onAuthExpired, onExpanded, updateForm }: ItemProps) {
+const TimelineItem = memo(function TimelineItem({ row, inline, memory, origin, ready, active, exchange, jobs, publications, revealDetails, onRevealActivity, onAuthExpired, onExpanded, updateForm }: ItemProps) {
   const renderOutput = (entry: DisplayRow['entry']) => <UnifiedOutput entry={entry} origin={origin} ready={ready} active={active} onAuthExpired={onAuthExpired} onExpanded={onExpanded} />
   const displays = publications?.map(({ key, entry }) => <div key={key} tabIndex={-1} data-timeline-key={key} data-sequence={entry.sequence}>
     {renderOutput(entry)}
     <PublicationDetails entry={entry} />
   </div>)
   return <div role="listitem" className="timeline-row" tabIndex={-1} data-timeline-key={row.key} data-sequence={'entry' in row ? row.entry.sequence : undefined}>
-    <PresentationMemory memory={memory}><TimelineContent onRevealActivity={onRevealActivity} row={row} streamingActive={ready && active} exchange={exchange} jobs={jobs} publications={displays} revealDetails={revealDetails} /></PresentationMemory>
+    <PresentationMemory memory={memory}><TimelineContent inline={inline} onRevealActivity={onRevealActivity} row={row} streamingActive={ready && active} exchange={exchange} jobs={jobs} publications={displays} revealDetails={revealDetails} /></PresentationMemory>
     {row.kind === 'entry' && row.entry.kind === 'output' && renderOutput(row.entry)}
     {row.kind === 'entry' && row.entry.kind === 'form' && <MountedForm form={row.entry.form} ready={ready} active={active} onAuthExpired={onAuthExpired} onStateChange={updateForm} />}
     {'entry' in row && row.entry.kind !== 'message' && <PublicationDetails entry={row.entry} />}

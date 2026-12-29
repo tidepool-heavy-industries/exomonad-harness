@@ -1,5 +1,5 @@
 import { useMemo } from 'react'
-import { PresentationDetails, usePresentationChoice } from './presentation-state'
+import { usePresentationChoice } from './presentation-state'
 import type { HistoryEntry } from './history-client'
 import { MessageContent, MessagePresentation, type MessageKind } from './MessagePresentation'
 import type { CodeLanguage } from './Code'
@@ -133,17 +133,21 @@ export function ordinaryItem(entry: { readonly item: unknown; readonly modelItem
   return entry.modelItem === undefined ? entry.item : entry.modelItem
 }
 
+// Hidden or whitespace-only reasoning contributes metadata alone. Unknown
+// blocks still need a visible row and an explicit raw inspection route.
+export function opaqueReasoning(entry: { item: unknown; modelItem?: unknown }) {
+  if (!object(entry.item) || entry.item.type !== 'reasoning') return false
+  const view = readable(ordinaryItem(entry))
+  return view?.kind === 'reasoning' && view.texts.length === 0 && !view.unknownBlocks
+}
+
 /** Presentation never replaces the wire item; raw formatting happens only on inspection. */
 export default function HistoryItem({ entry, listItem = true, diagnostics = true, publication }: { readonly entry: Omit<HistoryEntry, 'byteLen'> & { readonly byteLen?: HistoryEntry['byteLen'] }; readonly listItem?: boolean; readonly diagnostics?: boolean; readonly publication?: { sequence: string; requestId: string } }) {
   const view = useMemo(() => readable(ordinaryItem(entry)), [entry.item, entry.modelItem])
   const [showRaw, setShowRaw] = usePresentationChoice('raw-item')
   const ordinaryRaw = useMemo(() => !view ? JSON.stringify(ordinaryItem(entry), null, 2) : undefined, [entry.item, entry.modelItem, view])
   const raw = useMemo(() => showRaw ? JSON.stringify(entry.item, null, 2) : undefined, [entry.item, showRaw])
-  // Empty or opaque-only reasoning adds no chat content; unfamiliar blocks remain inspectable.
-  if (object(entry.item) && entry.item.type === 'reasoning' && view?.texts.length === 0 && !view.unknownBlocks) return publication
-    ? <PresentationDetails memoryKey="evidence" className="chat-message-details" summary="Publication details">
-      <p>Sequence {publication.sequence} · exchange {publication.requestId} · position {entry.position}</p>
-    </PresentationDetails> : null
+  if (opaqueReasoning(entry)) return null
   const texts = view?.texts.map((part, index, parts) => <div key={index} className={`history-${part.kind}`}>
     <MessageContent text={part.text} copyText={part.copyText} format={part.format} language={part.language} bounded={part.kind === 'code'} memoryKey={`part:${index}`} label={`${part.label} item ${entry.position}${parts.length > 1 ? ` block ${index + 1}` : ''}`} />
   </div>)

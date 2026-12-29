@@ -42,10 +42,11 @@ export function visibleJobState(state: string): boolean {
   return ['queued', 'pending', 'running', 'failed', 'cancelled', 'interrupted', 'cancellation_unconfirmed'].includes(state)
 }
 
-export default function ToolActivity({ row, streamingActive, exchange, jobs = noJobs, publications, revealDetails }: {
-  row: Extract<TimelineRow, { kind: 'activity' | 'live' }>; streamingActive: boolean; exchange?: ExchangeObservation; jobs?: readonly ToolJobObservation[]; publications?: ReactNode; revealDetails?: boolean
+export default function ToolActivity({ row, inline, streamingActive, exchange, jobs = noJobs, publications, revealDetails }: {
+  row: Extract<TimelineRow, { kind: 'activity' | 'live' }>; inline?: boolean; streamingActive: boolean; exchange?: ExchangeObservation; jobs?: readonly ToolJobObservation[]; publications?: ReactNode; revealDetails?: boolean
 }) {
   const notebook = isNotebookActivity(row)
+  const compact = notebook || !!inline
   const entry = row.kind === 'activity' ? row.entry : undefined
   const view = entry ? readable(entry.item) : undefined
   const results = row.kind === 'activity' ? row.results : []
@@ -54,7 +55,7 @@ export default function ToolActivity({ row, streamingActive, exchange, jobs = no
   const streaming = row.kind === 'live' && streamingActive && row.live.some(item => item.streaming)
   const inputStatus = interrupted ? 'Interrupted input preview' : streaming ? 'Streaming input' : 'Input preview'
   const resultStatus = entry?.tool ? 'No result loaded' : 'Operation ownership unavailable'
-  const status = row.kind === 'live' ? inputStatus : results.length === 0 ? resultStatus : notebook ? undefined : 'Result retained'
+  const status = row.kind === 'live' ? inputStatus : results.length === 0 ? resultStatus : compact ? undefined : 'Result retained'
   const jobStates = [...new Set(jobs.filter(job => visibleJobState(job.state)).map(job => job.state))]
   const notices = [...jobStates.map(state => `Job ${state.replaceAll('_', ' ')}`), ...(status ? [status] : [])]
   const issue = interrupted || jobStates.some(state => state === 'failed' || state === 'interrupted' || state === 'cancellation_unconfirmed')
@@ -65,11 +66,11 @@ export default function ToolActivity({ row, streamingActive, exchange, jobs = no
   const title = <header className="tool-heading">
     <h3>{notebook ? 'Haskell' : name}</h3>
     {notices.length > 0 && <span className={issue ? 'tool-status tool-status-issue' : 'tool-status'}>{notices.join(' · ')}</span>}
-    {notebook && details}
+    {compact && details}
   </header>
   const hasSource = row.kind === 'live' ? row.live.length > 0 : Boolean(view?.texts.length)
-  const heading = notebook && hasSource ? title : undefined
-  return <section className={notebook ? 'tool-activity notebook-cell' : 'tool-activity'} aria-label={`${name} tool call`}>
+  const heading = compact && hasSource ? title : undefined
+  return <section className={compact ? 'tool-activity inline-tool' : 'tool-activity'} aria-label={`${name} tool call`}>
     {heading === undefined && title}
     <div className="tool-source" translate="no">{row.kind === 'live'
       ? row.live.map((item, index) => <LiveToolContent key={index} item={item} streamingActive={streamingActive} index={index}
@@ -79,26 +80,24 @@ export default function ToolActivity({ row, streamingActive, exchange, jobs = no
     {entry && !view && <HistoryItem listItem={false} diagnostics={false} entry={{ position: entry.position, hash: entry.hash, item: entry.item }} />}
     {row.kind === 'live' && row.live.some(item => item.overflow) && <p className="tool-preview-notice">Partial input preview</p>}
     {results.length > 0 && <div className="tool-results">
-      {!notebook && <h4>Result</h4>}
-      {results.map((result, index) => <ToolOutput key={result.key} result={result} notebook={notebook} first={index === 0} />)}
+      {results.map((result, index) => <ToolOutput key={result.key} result={result} inline={compact} heading={index === 0 ? <h4>{notebook ? 'Output' : 'Result'}</h4> : undefined} />)}
     </div>}
-    {!notebook && details}
+    {!compact && details}
   </section>
 }
 
-function ToolOutput({ result, notebook, first }: { result: ToolResultRow; notebook: boolean; first: boolean }) {
+function ToolOutput({ result, inline, heading }: { result: ToolResultRow; inline: boolean; heading?: ReactNode }) {
   const entry = result.entry
   const view = readable(ordinaryItem(entry))
   const parts = view?.texts.filter(part => part.text !== '')
-  const heading = notebook && first ? <h4>Output</h4> : undefined
-  return <div className="tool-result" data-timeline-key={notebook ? result.key : undefined}
-    data-sequence={notebook ? entry.sequence : undefined} tabIndex={notebook ? -1 : undefined}>
+  return <div className="tool-result" data-timeline-key={inline ? result.key : undefined}
+    data-sequence={inline ? entry.sequence : undefined} tabIndex={inline ? -1 : undefined}>
     <PresentationMemory namespace={`result:${entry.sequence}`}>
       {!view ? <>{heading}<HistoryItem listItem={false} diagnostics={false} entry={entry} /></>
         : !parts?.length ? <>{heading}<p className="tool-status">No text output</p></>
         : parts.map((part, index) => <MessageContent key={index} text={part.text} copyText={part.copyText}
           label={`Result ${entry.sequence}`} memoryKey={`result:${index}`} bounded
-          heading={notebook ? index === 0 && heading ? heading : null : undefined} />)}
+          heading={index === 0 ? heading : null} />)}
     </PresentationMemory>
   </div>
 }

@@ -31,35 +31,35 @@
 .execution-log li { margin-block: .2rem; }
 .execution-log p { margin-block: .35rem; max-width: var(--prose-measure); }
 .tool-preview-notice { margin-block: 0 .6rem; color: var(--pending-text); font-size: var(--diagnostic-size); }
-.notebook-cell .tool-source { --content-preview-height: 12rem; }
-.notebook-cell .tool-results { --content-preview-height: 9rem; }
-.notebook-cell .tool-source .message-code-block { margin: 0; border: 0; border-radius: 0; background: transparent; }
-.notebook-cell .tool-source .message-code-bar { padding: 0; border: 0; background: transparent; }
-.notebook-cell .tool-source .message-code-block pre { background: transparent; padding: .15rem 0; }
-.notebook-cell .message-content-actions { margin-block-start: .2rem; }
-.notebook-cell .tool-source :is(button, summary),
-.notebook-cell .tool-results :is(button, summary) { font-size: var(--diagnostic-size); }
+.inline-tool .tool-source { --content-preview-height: 12rem; }
+.inline-tool .tool-results { --content-preview-height: 9rem; }
+.inline-tool .tool-source .message-code-block { margin: 0; border: 0; border-radius: 0; background: transparent; }
+.inline-tool .tool-source .message-code-bar { padding: 0; border: 0; background: transparent; }
+.inline-tool .tool-source .message-code-block pre { background: transparent; padding: .15rem 0; }
+.inline-tool .message-content-actions { margin-block-start: .2rem; }
+.inline-tool .tool-source :is(button, summary),
+.inline-tool .tool-results :is(button, summary) { font-size: var(--diagnostic-size); }
 
 @media (pointer: coarse) {
   .execution-log > summary { display: list-item; align-content: center; min-height: 44px; }
 }
 
-.timeline-row:has(> .notebook-cell) { padding-block: 0; }
-.notebook-cell { margin-block: 0; }
-.notebook-cell .tool-source { padding-block: 0 .4rem; }
-.notebook-cell .tool-results { padding-block: 0 .4rem; }
-.notebook-cell .tool-heading { flex: 1 1 auto; align-items: center; justify-content: flex-start; gap: .1rem .55rem; padding: .2rem 0; }
-.notebook-cell .tool-heading .execution-log { border: 0; padding: 0; }
-.notebook-cell .tool-heading .execution-log[open] { flex-basis: 100%; }
-.notebook-cell .tool-heading .execution-log > summary { padding: .15rem .2rem; font-weight: 400; }
-.notebook-cell h4 { margin: 0; }
-.notebook-cell .message-content-bar,
-.notebook-cell .tool-source .message-code-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 0 .4rem; }
-.notebook-cell .message-content-bar .message-content-actions { margin-block: 0; margin-inline-start: auto; }
-.notebook-cell .message-content-bar button.message-copy,
-.notebook-cell .message-code-bar button.message-copy { min-inline-size: 32px; padding-inline: .35rem; }
-.notebook-cell .message-copy-status { flex-basis: 100%; }
+.timeline-row:has(> .inline-tool) { padding-block: 0; }
+.inline-tool { margin-block: 0; }
+.inline-tool .tool-source { padding-block: 0 .4rem; }
+.inline-tool .tool-results { padding-block: 0 .4rem; }
+.inline-tool .tool-heading { flex: 1 1 auto; align-items: center; justify-content: flex-start; gap: .1rem .55rem; padding: .2rem 0; }
+.inline-tool .tool-heading .execution-log { border: 0; padding: 0; }
+.inline-tool .tool-heading .execution-log[open] { flex-basis: 100%; }
+.inline-tool .tool-heading .execution-log > summary { padding: .15rem .2rem; font-weight: 400; }
+.inline-tool h4 { margin: 0; }
+.inline-tool .message-content-bar,
+.inline-tool .tool-source .message-code-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 0 .4rem; }
+.inline-tool .message-content-bar .message-content-actions { margin-block: 0; margin-inline-start: auto; }
+.inline-tool .message-content-bar button.message-copy,
+.inline-tool .message-code-bar button.message-copy { min-inline-size: 32px; padding-inline: .35rem; }
+.inline-tool .message-copy-status { flex-basis: 100%; }
 @media (pointer: coarse) {
-  .notebook-cell .message-content-bar button.message-copy,
-  .notebook-cell .message-code-bar button.message-copy { min-inline-size: 44px; }
+  .inline-tool .message-content-bar button.message-copy,
+  .inline-tool .message-code-bar button.message-copy { min-inline-size: 44px; }
 }

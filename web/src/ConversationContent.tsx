@@ -9,9 +9,9 @@ import type { TimelineRow } from './chat-timeline'
 import { RichViewRenderer } from './rich-view'
 import ToolActivity, { toolCallName, type ExchangeObservation, type ToolJobObservation } from './ToolActivity'
 
-export function TimelineContent({ row, streamingActive, exchange, jobs, publications, revealDetails, onRevealActivity }: { row: TimelineRow; streamingActive: boolean; exchange?: ExchangeObservation; jobs?: readonly ToolJobObservation[]; publications?: ReactNode; revealDetails?: boolean; onRevealActivity: (key: string) => void }) {
+export function TimelineContent({ row, inline, streamingActive, exchange, jobs, publications, revealDetails, onRevealActivity }: { row: TimelineRow; inline: boolean; streamingActive: boolean; exchange?: ExchangeObservation; jobs?: readonly ToolJobObservation[]; publications?: ReactNode; revealDetails?: boolean; onRevealActivity: (key: string) => void }) {
   if (row.kind === 'activity' || row.kind === 'live' && row.live.every(item => item.channel === 'tool_input' || item.channel === 'tool_arguments')) {
-    return <ToolActivity row={row} streamingActive={streamingActive} exchange={exchange} jobs={jobs} publications={publications} revealDetails={revealDetails} />
+    return <ToolActivity row={row} inline={inline} streamingActive={streamingActive} exchange={exchange} jobs={jobs} publications={publications} revealDetails={revealDetails} />
   }
   if (row.kind === 'live') return <div className="live-message">{row.live.map(item => <MessagePresentation key={outputKey(item)} listItem={false}
     kind={item.channel === 'reasoning' || item.channel === 'reasoning_summary' ? 'reasoning' : item.channel === 'tool_input' || item.channel === 'tool_arguments' ? 'activity' : 'assistant'}
