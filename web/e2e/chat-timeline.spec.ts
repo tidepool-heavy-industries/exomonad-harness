@@ -234,3 +234,69 @@ test('a missing saved row lets the reader choose a new position', async ({ page,
   await expect(missing).not.toBeAttached()
   await expect(latest).not.toBeAttached()
 })
+
+test('notebook displays keep their multiplicity alongside bindings and warnings', async ({ page, request }) => {
+  const tool: ChatTool = { operation: { origin: modelOrigin, request: 'issuer', call: 'cell' }, invocation: { request: 'issuer', position: '0', hash } }
+  const base = { kind: 'message' as const, requestId: 'issuer', position: '0', tool, hash, providerItemId: null, inputOperation: null }
+  const entries: ChatEntry[] = [{ ...base, sequence: '1', item: {
+    type: 'custom_tool_call', name: 'haskell', call_id: 'cell', input: 'let x = 4\ndisplay x\ndisplay x',
+  } }]
+  const items = [0, 1, 2].map(index => {
+    const sequence = index + 1
+    const identity = [7, 1, index]
+    const output = { run: origin.run, sequence }
+    const execution = 'exact-execution'
+    if (index) entries.push({ kind: 'output', sequence: String(sequence), output: {
+      reference: { origin, sequence: String(sequence) }, emission: {
+        origin, conversation: modelOrigin, id: { displaySlot: String(index), pageOrdinal: '0' },
+        execution: { kind: 'notebook', execution, inputUnitIndex: String(index), effectOrdinal: '1' },
+        page: { text: '4', unavailable: false, expansions: [] },
+      },
+    } })
+    return { index, status: 'committed', presentation: { status: 'notebook', output: index ? '4' : '' },
+      warnings: index === 2 ? ['Retained warning'] : [], operations: index ? [{
+        disposition: 'committed', id: { execution, inputUnitIndex: index, effectOrdinal: 1 },
+        display: { identity, output, text: '4', expansions: [], unavailable: false },
+        displayPublication: { status: 'published', output, publication: { display: identity, pageOrdinal: 0 } },
+      }] : [] }
+  })
+  const canonical = { nativeResult: { version: 1, kind: 'workbench', presentation: 'notebook_v1',
+    operation: { origin: modelOrigin, request_id: 'issuer', call_id: 'cell' },
+    body: { status: 'committed', publication: { status: 'published', bindings: ['x'] }, items },
+  } }
+  const modelItem = { type: 'custom_tool_call_output', call_id: 'cell', output: 'Published x\n4\n4\nRetained warning' }
+  entries.push({ ...base, sequence: '4', requestId: 'result', item: { ...modelItem, output: JSON.stringify(canonical) }, modelItem })
+  await openChat(page, request, entries)
+  const cell = page.getByRole('region', { name: 'haskell tool call' })
+  await expect(cell.getByLabel('Result 4', { exact: true })).toHaveText(modelItem.output)
+  await expect(page.getByRole('heading', { name: 'Displayed values' })).toHaveCount(0)
+  await cell.getByText('Cell details', { exact: true }).click()
+  await expect(cell.getByRole('heading', { name: 'Displayed values' })).toHaveCount(2)
+  for (const sequence of ['2', '3']) await expect(cell.locator(`[data-sequence="${sequence}"] pre`)).toHaveText('4')
+})
+
+test('one named tool with its adjacent result keeps opaque publications in exchange details', async ({ page, request }) => {
+  const tool: ChatTool = { operation: { origin: modelOrigin, request: 'issuer', call: 'browse' }, invocation: { request: 'issuer', position: '1', hash } }
+  const base = { kind: 'message' as const, requestId: 'issuer', hash, providerItemId: null, inputOperation: null }
+  const opaque = { ...base, position: '0', tool: null, item: { type: 'reasoning', encrypted_content: 'opaque', summary: [] } }
+  await openChat(page, request, [
+    message(1, 'First message'),
+    { ...opaque, sequence: '2' },
+    { ...base, position: '1', sequence: '3', tool, item: { type: 'custom_tool_call', name: 'Browse', call_id: 'browse', input: 'Lookup' } },
+    { ...base, position: '0', sequence: '4', requestId: 'claimant', tool, item: { type: 'custom_tool_call_output', call_id: 'browse', output: 'Found two records' } },
+    { ...opaque, sequence: '5', requestId: 'claimant', position: '1' },
+    message(6, 'Last message'),
+  ] satisfies ChatEntry[])
+  const list = page.getByRole('list', { name: 'Conversation entries' })
+  const activity = list.getByRole('region', { name: 'Browse tool call' })
+  await expect(activity.getByText('Found two records')).toBeVisible()
+  await expect(list.locator(':scope > [role="listitem"]')).toHaveCount(3)
+  await expect(list.getByText(/Result retained|Publication details/)).toHaveCount(0)
+  await expect(list.locator('[data-sequence="4"]')).toHaveCount(1)
+  await page.getByText('Exchange details', { exact: true }).click()
+  await expect(page.getByText(/Sequence 2 · exchange issuer/)).toBeVisible()
+  await expect(page.getByText(/Sequence 5 · exchange claimant/)).toBeVisible()
+  await activity.getByText('Tool evidence', { exact: true }).click()
+  await activity.getByRole('button', { name: 'Show raw result item' }).click()
+  await expect(activity.getByLabel('Raw result item')).toContainText('Found two records')
+})
