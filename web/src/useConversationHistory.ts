@@ -14,10 +14,10 @@ export interface ConversationHistoryOptions {
   active: boolean
   onAuthExpired?: () => void
 }
-type HistoryViewport = Pick<ConversationViewport, 'pinned' | 'preserveAnchor' | 'notifyActivity' | 'clearActivity'>
+type HistoryViewport = Pick<ConversationViewport, 'reading' | 'pinned' | 'preserveAnchor' | 'notifyActivity' | 'clearActivity'>
 
 /** Owns retained data only. Viewport policy is supplied by the mounted chat. */
-export function useConversationHistory({ origin, requestId, revision, ready, active, onAuthExpired }: ConversationHistoryOptions, { pinned, preserveAnchor, notifyActivity, clearActivity }: HistoryViewport) {
+export function useConversationHistory({ origin, requestId, revision, ready, active, onAuthExpired }: ConversationHistoryOptions, { reading, pinned, preserveAnchor, notifyActivity, clearActivity }: HistoryViewport) {
   const observeInputs = useContext(ObserveInputPage)
   const [page, setPage] = useState<UnifiedPage>()
   const [entries, setEntries] = useState<readonly UnifiedEntry[]>([])
@@ -40,6 +40,11 @@ export function useConversationHistory({ origin, requestId, revision, ready, act
   function updateForm(form: StoredActorForm) {
     publishEntries(mergeEntries(entriesRef.current, [{ kind: 'form', sequence: form.sequence, form }]))
   }
+  const wake = useRef<() => void>()
+  useEffect(() => { wake.current?.() }, [revision])
+  useEffect(() => {
+    if (!reading && pinned.current && applied.current?.pinned === false) wake.current?.()
+  }, [reading])
   useEffect(() => {
     if (!ready) return
     const controller = new AbortController()
@@ -47,13 +52,21 @@ export function useConversationHistory({ origin, requestId, revision, ready, act
     controllerOlder.current?.abort()
     setLoadingOlder(false)
     let timer: ReturnType<typeof setTimeout> | undefined
+    let busy = false
+    let pending = false
+    let idleDelay = 0
     const load = async () => {
+      if (busy) { pending = true; return }
+      busy = true
       try {
         const observe = observeInputs?.()
         const previous = applied.current
         const read = await readUnifiedPage(origin, requestId, undefined, controller.signal, onAuthExpired, previous?.read)
         if (!controller.signal.aborted && currentGeneration === generation.current) {
           setIssue('')
+          // Reconcile missed events even on idle connections. Only unchanged
+          // responses back off, so bursts still get two quick follow-up reads.
+          idleDelay = read === previous?.read ? Math.min(30_000, idleDelay * 2 || 2_000) : 0
           // A reader who resumes following may need rows held back when the
           // identical page last arrived. An unpinned reader already has their slice.
           if (read === previous?.read && (!pinned.current || previous.pinned) && !replaceLatest.current) {
@@ -84,11 +97,24 @@ export function useConversationHistory({ origin, requestId, revision, ready, act
           observe?.(entriesRef.current, pinned.current && next.previousBefore !== null)
         }
       } catch (error) { if (!controller.signal.aborted) setIssue(error instanceof Error ? error.message : String(error)) }
-      finally { if (!controller.signal.aborted && active) timer = setTimeout(load, 2000) }
+      finally {
+        busy = false
+        if (!controller.signal.aborted) {
+          if (pending) { pending = false; void load() }
+          else if (active) timer = setTimeout(load, idleDelay || 2_000)
+        }
+      }
+    }
+    // Coalesce a burst into one follow-up. An in-flight read may be the only
+    // available view of a submission, and revisions never invalidate old pages.
+    wake.current = () => {
+      clearTimeout(timer)
+      idleDelay = 0
+      void load()
     }
     void load()
-    return () => { controller.abort(); controllerOlder.current?.abort(); clearTimeout(timer) }
-  }, [identity, requestId, revision, ready, active, attempt, onAuthExpired, observeInputs])
+    return () => { wake.current = undefined; controller.abort(); controllerOlder.current?.abort(); clearTimeout(timer) }
+  }, [identity, requestId, ready, active, attempt, onAuthExpired, observeInputs])
   async function loadOlder() {
     if (older === null || loadingOlder || !ready) return
     const controller = new AbortController()

@@ -186,6 +186,9 @@ export default function App({ sessionBar, data, onHostCommand, onDemoCommand, on
   const selectedCommands = useMemo(() => showChat && selectedIdentity !== undefined
     ? pendingCommands.filter(record => actorIdentityKey(record.submission.command.target) === selectedIdentity) : emptyCommands,
   [showChat, selectedIdentity, pendingCommands]);
+  const inputRevision = useMemo(() => JSON.stringify(selectedCommands
+    .filter(record => record.submission.command.action === 'input')
+    .map(record => [record.submission.operation_id, record.state, record.inputObservation?.state])), [selectedCommands]);
   const chatCommands = showChat && showAllOperations ? pendingCommands : selectedCommands;
   const chatReceipts = useMemo(() => {
     if (!showChat) return [];
@@ -271,7 +274,7 @@ export default function App({ sessionBar, data, onHostCommand, onDemoCommand, on
         {route.screen === 'tree' && (embedded ? <ActiveWorkerTree data={data} route={route} navigate={navigate} /> : <ConversationTreeView {...{ actors, conversations, link, inspect, route, setPage, setActorPage }} />)}
         {route.screen === 'timeline' && timeline}
         {showInbox && <InboxView {...{ inbox, endpoints, endpointNodes, endpointActors, link, route, navigate, setPage }} />}
-        {showChat && <ChatInputs key={selectedIdentity} records={selectedCommands}><WorkerChat data={data} route={route} transportPhase={transportPhase} issue={issue} onAuthExpired={onAuthExpired}
+        {showChat && <ChatInputs key={selectedIdentity} records={selectedCommands}><WorkerChat inputRevision={inputRevision} data={data} route={route} transportPhase={transportPhase} issue={issue} onAuthExpired={onAuthExpired}
           outgoing={<OutgoingInputs unified={!!resolved.actor?.outputOrigin} records={selectedCommands} editable={acceptsDraft(resolved.actor, Boolean(issue || resolved.missing))} />}
           composer={<ActorComposer onRetry={onRetry} key={selectedIdentity ?? 'none'} data={data} route={route} unavailable={Boolean(issue || resolved.missing)} ready={transportPhase === 'ready'} onHostCommand={onHostCommand} operations={selectedCommands} />} /></ChatInputs>}
         {showDemo && <CommandView {...{ onDemoCommand, transportPhase, demoFeedback, acceptedCommandIds, commandIds, timeline }} />}

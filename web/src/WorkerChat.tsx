@@ -1,4 +1,5 @@
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { belongsTo } from './live-output'
 import { useWorkerReads } from './useWorkerReads'
 import { clearConversationViewportRetention } from './useConversationViewport'
 import ChatHistory, { clearChatHistoryRetention } from './ChatHistory'
@@ -234,8 +235,8 @@ export function WorkerNavigation({ data, route, navigate, root, children }: {
   </div>
 }
 
-export default function WorkerChat({ data, route, transportPhase, issue, onAuthExpired, composer, outgoing }: {
-  data: HarnessViewModel; route: RouteState
+export default function WorkerChat({ data, inputRevision, route, transportPhase, issue, onAuthExpired, composer, outgoing }: {
+  data: HarnessViewModel; inputRevision?: string; route: RouteState
   transportPhase: TransportPhase; issue?: string; onAuthExpired?: () => void; composer?: ReactNode; outgoing?: ReactNode
 }) {
   const viewportRef = useRef<HTMLDivElement>(null)
@@ -261,6 +262,8 @@ export default function WorkerChat({ data, route, transportPhase, issue, onAuthE
   const refreshKey = JSON.stringify([exactHead, exactHead ? requests.get(exactHead)?.historyRefreshKey : undefined,
     conversationVersion ?? data.nodes.find(node => node.id === conversationId)?.version,
     associated.map(item => [item.id, item.historyRefreshKey])])
+  const chatRevision = JSON.stringify([inputRevision, outputRevision, refreshKey,
+    identity && historyRevisions.filter(item => belongsTo(item, identity)).map(item => [item.requestId, item.version])])
   const active = !!resolved.actor && ['running', 'waiting'].includes(resolved.actor.lifecycle)
   const ready = transportPhase === 'ready'
   const historyKey = JSON.stringify([context, conversationId])
@@ -289,7 +292,7 @@ export default function WorkerChat({ data, route, transportPhase, issue, onAuthE
               {outputOrigin ? <UnifiedChat key={actorOutputKey(outputOrigin)}
                 viewportRef={viewportRef} contentRef={contentRef} viewportKey={context}
                 origin={outputOrigin} requestId={head?.id ?? exactHead} modelOrigin={{ kind: 'embedded', ...identity }}
-                revision={outputRevision} ready={ready} active={active} onAuthExpired={onAuthExpired}
+                revision={chatRevision} ready={ready} active={active} onAuthExpired={onAuthExpired}
                 liveOutput={liveOutput} requests={requests} jobs={jobs} legacy={history} /> : history}
               {resolved.actor?.kind === 'workflow' && <WorkflowMessages key={context} data={data} identity={identity} />}
             </>}

@@ -17,7 +17,7 @@ const firstPage = { origin, entries: [entry], legacyHistory: false, cutoverSeque
 afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals() })
 
 function viewport() {
-  return { pinned: { current: false }, preserveAnchor: vi.fn(), notifyActivity: vi.fn(), clearActivity: vi.fn() }
+  return { reading: true, pinned: { current: false }, preserveAnchor: vi.fn(), notifyActivity: vi.fn(), clearActivity: vi.fn() }
 }
 
 it('keeps a byte-identical poll out of the render and anchor path, but applies same-sequence form metadata changes', async () => {
