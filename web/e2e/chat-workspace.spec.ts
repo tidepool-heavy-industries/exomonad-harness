@@ -76,7 +76,7 @@ test('exact operation inclusion reconciles one outgoing message and leaves equal
   const first = commands[0]
   await control(request, 'status', { operationId: first.operation_id, command: first.command, state: 'input_admitted', envelopeId: '1',
     receipt: { commandId: first.operation_id, target: first.command.target, outcome: 'admitted', envelopeId: '1' },
-    inputObservation: { state: 'included', request: 'exact-inclusion-request' } })
+    inputObservation: { state: 'included', request: 'request-worker-1' } })
   await expect(page.locator(`[data-local-operation-id="${first.operation_id}"]`)).toBeVisible()
   await expect.poll(async () => (await observations(request)).statusReads.filter((id: string) => id === first.operation_id).length).toBeGreaterThan(1)
   await control(request, 'config', { chatEntries: [message('1', { target: first.command.target, operationId: first.operation_id, envelopeId: '1' })] })
@@ -88,7 +88,7 @@ test('exact operation inclusion reconciles one outgoing message and leaves equal
   await page.getByRole('button', { name: 'Conversation options' }).click()
   await page.locator('summary').filter({ hasText: /^Host operations$/ }).click()
   const record = page.locator(`[data-operation-id="${first.operation_id}"]`)
-  await expect(record).toContainText('exact-inclusion-request')
+  await expect(record).toContainText('request-worker-1')
   await expect(record).toContainText('input_admitted')
 })
 

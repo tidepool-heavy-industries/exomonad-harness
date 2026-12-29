@@ -1,4 +1,6 @@
-import { useMemo } from 'react'
+import { useContext, useMemo } from 'react'
+import { InputHistory, localInput } from './chat-inputs'
+import type { ChatInputOperation } from './generated/chat'
 import { usePresentationChoice } from './presentation-state'
 import type { HistoryEntry } from './history-client'
 import { MessageContent, MessagePresentation, type MessageKind } from './MessagePresentation'
@@ -92,7 +94,7 @@ export function readable(value: unknown): ReadableItem | undefined {
     const assistantLabel = phase === 'commentary' || phase === 'final' || phase === 'final_answer'
       ? `Assistant · ${phase === 'final_answer' ? 'final' : phase}`
       : phase === undefined ? 'Assistant' : `Assistant · unknown phase (${phase})`
-    return { label: value.role === 'assistant' ? assistantLabel : value.role === 'user' ? 'You' : `Message · ${value.role}`,
+    return { label: value.role === 'assistant' ? assistantLabel : value.role === 'user' ? 'Input · source unknown' : `Message · ${value.role}`,
       kind: value.role === 'user' ? 'human' : value.role === 'assistant' ? 'assistant' : 'activity',
       texts: content.texts.map((text) => ({ label: 'Text', text, kind: 'prose', format: value.role === 'assistant' ? 'markdown' : 'plain' })),
       unknownBlocks: content.unknownBlocks || (value.role === 'assistant' && phase !== undefined && phase !== 'commentary' && phase !== 'final' && phase !== 'final_answer') }
@@ -142,8 +144,9 @@ export function opaqueReasoning(entry: { item: unknown; modelItem?: unknown }) {
 }
 
 /** Presentation never replaces the wire item; raw formatting happens only on inspection. */
-export default function HistoryItem({ entry, listItem = true, diagnostics = true, publication }: { readonly entry: Omit<HistoryEntry, 'byteLen'> & { readonly byteLen?: HistoryEntry['byteLen'] }; readonly listItem?: boolean; readonly diagnostics?: boolean; readonly publication?: { sequence: string; requestId: string } }) {
+export default function HistoryItem({ entry, listItem = true, diagnostics = true, publication }: { readonly entry: Omit<HistoryEntry, 'byteLen'> & { readonly byteLen?: HistoryEntry['byteLen'] }; readonly listItem?: boolean; readonly diagnostics?: boolean; readonly publication?: { sequence: string; requestId: string; inputOperation?: ChatInputOperation | null } }) {
   const view = useMemo(() => readable(ordinaryItem(entry)), [entry.item, entry.modelItem])
+  const history = useContext(InputHistory)
   const [showRaw, setShowRaw] = usePresentationChoice('raw-item')
   const ordinaryRaw = useMemo(() => !view ? JSON.stringify(ordinaryItem(entry), null, 2) : undefined, [entry.item, entry.modelItem, view])
   const raw = useMemo(() => showRaw ? JSON.stringify(entry.item, null, 2) : undefined, [entry.item, showRaw])
@@ -153,8 +156,13 @@ export default function HistoryItem({ entry, listItem = true, diagnostics = true
   </div>)
   // Routine messages stay compact in Chat. History retains their full inspection surface.
   const ordinaryMessage = Boolean(publication && (view?.kind === 'human' || view?.kind === 'assistant') && !view.unknownBlocks)
+  // The model's user role also includes memory and other injected context.
+  const userRole = view?.kind === 'human'
+  const input = userRole && publication?.inputOperation
+  const mine = input && localInput(history, input.operationId, publication!.sequence)
+  const title = mine ? 'You' : input ? 'Operator input' : view?.label ?? 'Unrecognized item · Raw data'
   const rawContent = showRaw && <MessageContent key="raw" text={raw ?? 'Raw data could not be represented as JSON.'} label={`Raw item ${entry.position}`} />
-  return <MessagePresentation listItem={listItem} kind={view?.kind ?? 'activity'} title={view?.label ?? 'Unrecognized item · Raw data'} quietTitle={ordinaryMessage} collapsed={view?.kind === 'reasoning' && view.texts.length > 0}
+  return <MessagePresentation listItem={listItem} kind={userRole && !mine ? 'activity' : view?.kind ?? 'activity'} title={title} quietTitle={ordinaryMessage && (!userRole || !!mine)} collapsed={view?.kind === 'reasoning' && view.texts.length > 0}
     details={diagnostics && !ordinaryMessage ? <>
       {publication && <p className="meta">Sequence {publication.sequence} · exchange {publication.requestId}</p>}
       <p className="meta">Item {entry.position} · hash {entry.hash} {entry.byteLen !== undefined && <>· {entry.byteLen} bytes</>}</p>
