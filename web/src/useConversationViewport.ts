@@ -47,7 +47,7 @@ export function useConversationViewport(key: string, viewportRef?: RefObject<HTM
   const [newActivity, setNewActivity] = useState(false)
   const [positionUnavailable, setPositionUnavailable] = useState(false)
   const hasLoaded = useRef(false)
-  const expectedScroll = useRef<number>()
+  const expectedScroll = useRef<{ element: HTMLElement; top: number }>()
   const explicitJump = useRef(false)
   const outgoing = useRef<{ tail: string | undefined }>()
   const schedule = useRef<() => void>()
@@ -72,20 +72,26 @@ export function useConversationViewport(key: string, viewportRef?: RefObject<HTM
     const row = visibleRow(transcript, boundary)
     if (row) retain({ key: rowKey(row), offset: row.getBoundingClientRect().top - boundary })
   }
-  function stopFollowing() {
+  function scroll(element: HTMLElement, move: () => void) {
+    const before = element.scrollTop
+    move()
+    const top = element.scrollTop
+    // No event is queued for a no-op, including a write clamped at the end.
+    expectedScroll.current = top === before ? undefined : { element, top }
+  }
+  function revealRow(target: string | HTMLElement, focus?: HTMLElement) {
+    const row = typeof target === 'string' ? findRow(content(), target) : target
+    const element = surface()
+    if (!row || !element) return false
+    explicitJump.current = false
     pinned.current = false
     initial.current = undefined
     setRestoringKey(undefined)
     setPositionUnavailable(false)
     setReading(true)
-  }
-  function revealRow(key: string) {
-    const row = findRow(content(), key)
-    if (!row) return false
-    stopFollowing()
-    row.scrollIntoView?.({ block: 'start' })
-    expectedScroll.current = surface()?.scrollTop
-    row.focus({ preventScroll: true })
+    scroll(element, () => row.scrollIntoView?.({ block: 'start' }))
+    const destination = focus ?? row
+    destination.focus({ preventScroll: true })
     preserveAnchor()
     return true
   }
@@ -106,10 +112,6 @@ export function useConversationViewport(key: string, viewportRef?: RefObject<HTM
     const transcript = content()
     if (!scrollport || !transcript) return
     let frame: number | undefined
-    function write(element: HTMLElement, top: number) {
-      element.scrollTop = top
-      expectedScroll.current = element.scrollTop
-    }
     function refresh() {
       frame = undefined
       const element = surface()
@@ -139,14 +141,14 @@ export function useConversationViewport(key: string, viewportRef?: RefObject<HTM
           return
         }
         const shift = row.getBoundingClientRect().top - viewportTop(element) - position.offset
-        if (Math.abs(shift) > 0.5) write(element, element.scrollTop + shift)
+        if (Math.abs(shift) > 0.5) scroll(element, () => { element.scrollTop += shift })
         if (initial.current) {
           initial.current = undefined
           setRestoringKey(undefined)
         }
         setPositionUnavailable(false)
       } else if (pinned.current) {
-        write(element, element.scrollHeight)
+        scroll(element, () => { element.scrollTop = element.scrollHeight })
         explicitJump.current = false
         setNewActivity(false)
       }
@@ -157,7 +159,11 @@ export function useConversationViewport(key: string, viewportRef?: RefObject<HTM
     const observeScroll = (event: Event) => {
       const element = surface()
       if (!element || (isPage(element) ? event.currentTarget !== window : event.currentTarget !== element)) return
-      if (expectedScroll.current === element.scrollTop) { expectedScroll.current = undefined; return }
+      // A different destination supersedes the write. Never suppress a later
+      // manual return to the same coordinate.
+      const expected = expectedScroll.current
+      expectedScroll.current = undefined
+      if (expected?.element === element && expected.top === element.scrollTop) return
       // The browser can scroll while focusing the jump action or switching
       // workers. Let the caller's explicit target settle first.
       if (explicitJump.current || initial.current) return
@@ -184,6 +190,7 @@ export function useConversationViewport(key: string, viewportRef?: RefObject<HTM
     document.addEventListener('selectionchange', queue)
     return () => {
       if (frame !== undefined) window.cancelAnimationFrame(frame)
+      expectedScroll.current = undefined
       schedule.current = undefined
       observer?.disconnect()
       scrollport.removeEventListener('scroll', observeScroll)
@@ -193,7 +200,7 @@ export function useConversationViewport(key: string, viewportRef?: RefObject<HTM
     }
   }, [key, viewportRef, contentRef, attentionRef])
 
-  return { section, pinned, reading, newActivity, restoringKey, positionUnavailable, preserveAnchor, revealRow, stopFollowing, jumpToLatest,
+  return { section, pinned, reading, newActivity, restoringKey, positionUnavailable, preserveAnchor, revealRow, jumpToLatest,
     refreshLayout(loaded: boolean) { hasLoaded.current = loaded; schedule.current?.() },
     notifyActivity: () => setNewActivity(true), clearActivity: () => setNewActivity(false) }
 }

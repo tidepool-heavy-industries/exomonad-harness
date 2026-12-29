@@ -82,11 +82,9 @@ function UnifiedChatView({ viewportRef, contentRef, viewportKey, origin, request
     if (!next) return
     lastFormJump.current = next.form.opening.mountId
     const form = [...(section.current?.querySelectorAll<HTMLElement>('[data-mount-id]') ?? [])].find(element => element.dataset.mountId === next.form.opening.mountId)
-    viewport.stopFollowing()
-    const target = form?.querySelector<HTMLElement>('input:not(:disabled), textarea:not(:disabled), select:not(:disabled)') ?? form
-    form?.scrollIntoView?.({ block: 'start' })
-    target?.focus({ preventScroll: true })
-    viewport.preserveAnchor()
+    if (!form) return
+    const target = form.querySelector<HTMLElement>('input:not(:disabled), textarea:not(:disabled), select:not(:disabled)') ?? form
+    viewport.revealRow(form, target)
   }
   const previousLive = useRef(scopedOutput)
   useChatSelection(section, entries, scopedOutput)
